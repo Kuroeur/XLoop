@@ -75,19 +75,24 @@ def handle_hook(payload: Any) -> dict[str, Any]:
     recommend = session.get("recommend")
     wake_local, cron, wake_past = _format_wake_local(session.get("wake_at"))
     reason_text = _one_line(session.get("reason", ""))
+    rule = _one_line(session.get("rule"))  # written by bin/xloop with each decision
 
     if event == "UserPromptSubmit":
         if mode == "standby" and wake_past:
             detail = "wake time reached: run `~/.xloop/bin/xloop status --refresh` now"
+            rule = ""  # the saved rule says to sleep, which no longer applies
         elif mode == "standby" and wake_local:
-            detail = f"wake: {wake_local} (cron: {cron})"
+            detail = f"recommend: {recommend or 'none'} | wake: {wake_local} (cron: {cron})"
         elif mode == "paused" and reason_text:
             detail = f"reason: {reason_text}"
+        elif mode == "offload":
+            detail = f"recommend: {str(recommend or 'none')}"
         else:
             rec_label = "self (built-in subagent)" if recommend == "self" else str(recommend or "none")
             detail = f"recommend: {rec_label}"
+        rule_part = f"rule: {rule} | " if rule else ""
         ctx = (
-            f"xloop on | goal: {goal} | mode: {mode} | {detail} | "
+            f"xloop on | goal: {goal} | mode: {mode} | {detail} | {rule_part}"
             "run `~/.xloop/bin/xloop status` before handing out work; `~/.xloop/bin/xloop off` only when the user asks"
         )
         return {
@@ -102,24 +107,40 @@ def handle_hook(payload: Any) -> dict[str, Any]:
         return {}
     bg_tasks = payload.get("background_tasks")
     crons = payload.get("session_crons")
-    if (isinstance(bg_tasks, list) and len(bg_tasks) > 0) or (
-        isinstance(crons, list) and len(crons) > 0
-    ):
+    has_worker = isinstance(bg_tasks, list) and len(bg_tasks) > 0
+    if isinstance(crons, list) and len(crons) > 0:
+        return {}
+    # In standby a worker alone is not enough: self may run out before it finishes, so a wake-up
+    # must exist too (unless this Claude Code version does not report wake-ups at all).
+    if has_worker and (mode != "standby" or not isinstance(crons, list)):
         return {}
 
     if mode == "standby":
         if wake_past:
             msg = f"the wake time for goal '{goal}' has passed: run `~/.xloop/bin/xloop status --refresh` and follow it"
         elif wake_local and cron:
+            then = (
+                f"then hand work to {recommend} and stop once it is running."
+                if recommend and not has_worker
+                else "and then stop."
+            )
             msg = (
                 f"xloop is in standby for goal '{goal}'. "
-                f"Create a one-shot wake-up at {wake_local} (cron: {cron}) and then stop."
+                f"Create a one-shot wake-up at {wake_local} (cron: {cron}) {then}"
             )
         else:
             msg = (
                 f"xloop is in standby for goal '{goal}'. "
                 "Run `~/.xloop/bin/xloop status` to get the wake time, create a one-shot wake-up, and then stop."
             )
+        return {"decision": "block", "reason": msg}
+
+    if mode == "offload":
+        rec_label = str(recommend or "none")
+        msg = (
+            f"xloop is in offload mode for goal '{goal}'. Recommend: {rec_label}. "
+            f"Run `~/.xloop/bin/xloop status` before handing out work. {rule}"
+        ).rstrip()
         return {"decision": "block", "reason": msg}
 
     msg = (

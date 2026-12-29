@@ -121,7 +121,7 @@ class TestDecidePure(unittest.TestCase):
         q = all_healthy_quota()
         state = make_state(q)
         d = xloop.decide(state, "claude-code", NOW)
-        self.assertEqual(d["mode"], "active")
+        self.assertEqual(d["mode"], "offload")
         self.assertEqual(d["recommend"], "codex:gpt-6.3-astra")
         self.assertEqual(d["max_parallel"], {"write": 2, "readonly": 3})
 
@@ -129,7 +129,7 @@ class TestDecidePure(unittest.TestCase):
         q["codex"]["groups"] = [make_group("Codex", 10, 70)]
         q["antigravity"]["groups"][0] = make_group("Gemini Models", 25, 70)
         d = xloop.decide(make_state(q), "claude-code", NOW)
-        self.assertEqual(d["mode"], "active")
+        self.assertEqual(d["mode"], "offload")
         self.assertEqual(d["recommend"], "antigravity:gemini-4-neon")
         # 5h <= 25 throttles max_parallel to 1/1.
         self.assertEqual(d["max_parallel"], {"write": 1, "readonly": 1})
@@ -183,14 +183,50 @@ class TestDecidePure(unittest.TestCase):
         q["claude-code"]["groups"] = [make_group("claude-code", 4, 80, reset_5h=iso(self_reset))]
         d = xloop.decide(make_state(q), "claude-code", NOW)
         self.assertEqual(d["mode"], "standby")
-        self.assertIsNone(d["recommend"])
+        self.assertEqual(d["recommend"], "codex:gpt-6.3-astra")
         self.assertEqual(d["wake_at"], iso(self_reset + timedelta(minutes=1)))
+
+    def test_standby_recommends_free_worker_only_while_self_can_act(self) -> None:
+        q = all_healthy_quota()
+        q["claude-code"]["groups"] = [make_group("claude-code", 4, 70)]
+        d = xloop.decide(make_state(q), "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("standby", "codex:gpt-6.3-astra"))
+        self.assertIsNotNone(d["wake_at"])
+        self.assertEqual(d["max_parallel"], {"write": 2, "readonly": 3})
+
+        # First worker blocked -> next one, throttled when its own 5h quota is low.
+        q["codex"]["groups"] = [make_group("Codex", 10, 70)]
+        q["antigravity"]["groups"][0] = make_group("Gemini Models", 20, 70)
+        d = xloop.decide(make_state(q), "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("standby", "antigravity:gemini-4-neon"))
+        self.assertEqual(d["max_parallel"], {"write": 1, "readonly": 1})
+
+        # No free worker -> nothing to recommend.
+        q["antigravity"]["groups"][0] = make_group("Gemini Models", 10, 70)
+        d = xloop.decide(make_state(q), "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("standby", None))
+
+        # Self really cut off (cooldown) -> only sleep, even with free workers.
+        state = make_state(all_healthy_quota())
+        state["cooldowns"] = {
+            "claude-code": {"kind": "quota_5h", "until": iso(NOW + timedelta(hours=1)), "count": 1}
+        }
+        d = xloop.decide(state, "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("standby", None))
+
+        # Too long to wait -> still paused, without a recommendation.
+        q = all_healthy_quota()
+        q["claude-code"]["groups"] = [make_group("claude-code", 80, 4)]
+        state = make_state(q)
+        state["config"] = {**state.get("config", {}), "max_wait_hours": 0.01}
+        d = xloop.decide(state, "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("paused", None))
 
     def test_unknown_self_does_not_trigger_standby(self) -> None:
         q = all_healthy_quota()
         q["claude-code"] = {"groups": []}
         d = xloop.decide(make_state(q), "claude-code", NOW)
-        self.assertEqual(d["mode"], "active")
+        self.assertEqual(d["mode"], "offload")
         self.assertEqual(d["recommend"], "codex:gpt-6.3-astra")
 
         # When priority is only self and self is unknown, self is unavailable (not active).
@@ -229,7 +265,7 @@ class TestDecidePure(unittest.TestCase):
             "codex:codex|weekly|worker": {"reset_at": iso(NOW - timedelta(seconds=5))},
         }
         d = xloop.decide(make_state(q, latches=latches), "claude-code", NOW)
-        self.assertEqual(d["mode"], "active")
+        self.assertEqual(d["mode"], "offload")
         self.assertEqual(d["recommend"], "codex:gpt-6.3-astra")
         # Effective 5h is 100% (>25), so full max_parallel.
         self.assertEqual(d["max_parallel"], {"write": 2, "readonly": 3})
@@ -287,7 +323,7 @@ class TestDecidePure(unittest.TestCase):
             "claude-code",
             NOW,
         )
-        self.assertEqual(d["mode"], "active")
+        self.assertEqual(d["mode"], "offload")
         self.assertEqual(d["recommend"], "antigravity:claude-sonnet-4")
 
         # Missing wanted group -> unknown (not active).
@@ -367,7 +403,7 @@ class TestDecidePure(unittest.TestCase):
 
         # Expired cooldown no longer blocks.
         d_exp = xloop.decide(state, "claude-code", cd_until + timedelta(seconds=1))
-        self.assertEqual(d_exp["mode"], "active")
+        self.assertEqual(d_exp["mode"], "offload")
         self.assertEqual(d_exp["recommend"], "codex:gpt-6.3-astra")
 
         # Auth cooldown on only entry -> paused.
@@ -540,7 +576,11 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         r_on = self._run("on", "  ship\n\tv1  ", env_extra={"CLAUDE_CODE_SESSION_ID": "s1"})
         self.assertEqual(r_on.returncode, 0, r_on.stderr)
         self.assertIn("xloop: on | goal: ship v1", r_on.stdout)
-        self.assertLessEqual(len(r_on.stdout.strip().splitlines()), 6)
+        self.assertIn("mode: offload | recommend: codex:gpt-6.3-astra", r_on.stdout)
+        self.assertIn("quota: self 5h 80%/wk 70%", r_on.stdout)
+        self.assertIn("rule: allowed: plan", r_on.stdout)
+        saved = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["sessions"]["claude-code:s1"]["rule"], xloop.MODE_RULES["offload"])
         self.assertEqual(self._call_count(), 1)
 
         # Whitespace-only goal is an error and must not change stored goal.
@@ -569,7 +609,10 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         self.assertEqual(self._call_count(), 2)
         payload = json.loads(r_st.stdout)
         self.assertTrue(payload["active"])
+        self.assertEqual(payload["mode"], "offload")
         self.assertEqual(payload["recommend"], "codex:gpt-6.3-astra")
+        self.assertIn("self 5h 80%/wk 70%", payload["quota_line"])
+        self.assertIn("allowed: plan", payload["rule"])
 
         # status --refresh calls xsession.
         r_ref = self._run("status", "--refresh", env_extra={"CLAUDE_CODE_SESSION_ID": "s1"})
@@ -816,6 +859,129 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
             self.assertEqual(r.returncode, 1, f"expected 1 for {cmd}")
             self.assertEqual(state_path.read_text(encoding="utf-8"), corrupt)
 
+    def test_format_quota_line_and_stale_marker(self) -> None:
+        q = all_healthy_quota()
+        q["codex"]["source"] = "/tmp/rollout-2026-12-25.jsonl"
+        q["codex"]["updated_at"] = iso(NOW - timedelta(hours=2))
+        q["codex"]["groups"][0]["windows"][0]["reset_passed"] = True
+        q["antigravity"]["groups"] = [make_group("Gemini Models", 94.6, 61.6)]
+        line = xloop.format_quota_line(make_state(q), "claude-code", NOW)
+        self.assertIn("self 5h 80%/wk 70%", line)
+        self.assertIn("codex 5h reset/wk 70% (stale 2h)", line)
+        self.assertIn("agy-gemini 5h 94.6%/wk 61.6%", line)
+        self.assertIn("agy-claude ?", line)
+
+        # Live Codex source has no stale marker.
+        q2 = all_healthy_quota()
+        q2["codex"]["source"] = "codex app-server account/rateLimits/read"
+        q2["codex"]["updated_at"] = iso(NOW - timedelta(minutes=2))
+        line2 = xloop.format_quota_line(make_state(q2), "claude-code", NOW)
+        self.assertNotIn("stale", line2)
+
+    def test_session_config_overrides_and_latch_isolation(self) -> None:
+        q = {
+            "codex": {"groups": [make_group("Codex", 80, 80)]},
+            "antigravity": {
+                "groups": [
+                    make_group("Gemini Models", 80, 80),
+                    make_group("Claude and GPT models", 80, 80),
+                ]
+            },
+            "claude-code": {"groups": [make_group("claude-code", 80, 62)]},
+        }
+        self._set_quota(q)
+        env_a = {"CLAUDE_CODE_SESSION_ID": "sa"}
+        env_b = {"CLAUDE_CODE_SESSION_ID": "sb"}
+        self.assertEqual(self._run("on", "goal a", env_extra=env_a).returncode, 0)
+        self.assertEqual(self._run("on", "goal b", env_extra=env_b).returncode, 0)
+        calls = self._call_count()
+
+        # Both sessions start in global config; override session A to self-first with weekly offload=70
+        # and parallel=1/1 -> weekly 62% <= 70% immediately skips self and switches to offload.
+        r_cfg = self._run(
+            "config",
+            "--set",
+            'priority=["self", "codex:gpt-6.3-astra"]',
+            "--set",
+            "self_offload_weekly_pct=70",
+            "--set",
+            "max_parallel_write=1",
+            "--set",
+            "max_parallel_readonly=1",
+            env_extra=env_a,
+        )
+        self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
+        self.assertEqual(self._call_count(), calls)
+        self.assertIn("self_offload_weekly_pct = 70 (session)", r_cfg.stdout)
+
+        st_a = json.loads(self._run("status", "--json", env_extra=env_a).stdout)
+        self.assertEqual(st_a["mode"], "offload")
+        self.assertEqual(st_a["recommend"], "codex:gpt-6.3-astra")
+        self.assertEqual(st_a["max_parallel"], {"write": 1, "readonly": 1})
+
+        # Set session B to self-first WITHOUT raising weekly offload -> must stay active (not polluted by A's latch).
+        self.assertEqual(
+            self._run("config", "--set", 'priority=["self", "codex:gpt-6.3-astra"]', env_extra=env_b).returncode,
+            0,
+        )
+        st_b = json.loads(self._run("status", "--json", env_extra=env_b).stdout)
+        self.assertEqual(st_b["mode"], "active")
+        self.assertEqual(st_b["recommend"], "self")
+        self.assertEqual(st_b["max_parallel"], {"write": 2, "readonly": 3})
+
+        # Verify latches are scoped separately in state.json.
+        raw_state = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
+        self.assertIn("claude-code:sa|claude-code:claude-code|weekly|self_offload", raw_state["latches"])
+        self.assertNotIn("claude-code:sb|claude-code:claude-code|weekly|self_offload", raw_state["latches"])
+
+        # Re-running `xloop on` keeps session A's overrides.
+        self.assertEqual(self._run("on", "updated goal a", env_extra=env_a).returncode, 0)
+        cfg_a = json.loads(self._run("config", "--json", env_extra=env_a).stdout)
+        self.assertEqual(cfg_a["config"]["self_offload_weekly_pct"], 70)
+        self.assertEqual(cfg_a["sources"]["self_offload_weekly_pct"], "session")
+
+        # --unset falls back to global/default.
+        self.assertEqual(self._run("config", "--unset", "self_offload_weekly_pct", env_extra=env_a).returncode, 0)
+        self.assertEqual(self._run("clear", "self", env_extra=env_a).returncode, 0)
+        st_a2 = json.loads(self._run("status", "--json", env_extra=env_a).stdout)
+        self.assertEqual(st_a2["mode"], "active")
+
+        # Invalid key or value exits 1.
+        self.assertEqual(self._run("config", "--set", "bogus=1", env_extra=env_a).returncode, 1)
+        self.assertEqual(self._run("config", "--set", "self_offload_weekly_pct=150", env_extra=env_a).returncode, 1)
+        self.assertEqual(self._run("config", "--set", "max_parallel_write=0", env_extra=env_a).returncode, 1)
+        self.assertEqual(self._run("config", "--set", "max_parallel_write=true", env_extra=env_a).returncode, 1)
+        self.assertEqual(self._run("config", "--set", 'priority=["antigravity"]', env_extra=env_a).returncode, 1)
+
+        for bad in (
+            "max_wait_hours=Infinity",
+            "max_wait_hours=1e300",
+            "max_wait_hours=NaN",
+            "quota_cache_ttl_sec=Infinity",
+            "backoff_min=[5, Infinity]",
+        ):
+            r_bad = self._run("config", "--set", bad, env_extra=env_a)
+            self.assertEqual(r_bad.returncode, 1, bad)
+            self.assertIn("at most 1000000", r_bad.stderr)
+
+        # Global config update recomputes active sessions immediately.
+        self.assertEqual(
+            self._run("config", "--global", "--set", "max_parallel_readonly=4").returncode,
+            0,
+        )
+        st_b2 = json.loads(self._run("status", "--json", env_extra=env_b).stdout)
+        self.assertEqual(st_b2["max_parallel"], {"write": 2, "readonly": 4})
+
+        # `xloop off` removes session A's config and scoped latches, leaving session B intact.
+        self.assertEqual(self._run("off", env_extra=env_a).returncode, 0)
+        raw_after = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
+        self.assertNotIn("claude-code:sa", raw_after["sessions"])
+        self.assertFalse(any(k.startswith("claude-code:sa|") for k in raw_after["latches"]))
+        self.assertIn("claude-code:sb", raw_after["sessions"])
+
+        # Setting config on an inactive session fails cleanly.
+        self.assertEqual(self._run("config", "--set", "max_parallel_write=1", env_extra=env_a).returncode, 1)
+
 
 class TestClaudeCodeHook(unittest.TestCase):
     """Tests for hooks/claude_code.py covering every branch and subprocess safety."""
@@ -894,10 +1060,11 @@ class TestClaudeCodeHook(unittest.TestCase):
             {
                 "claude-code:s1": {
                     "goal": "build xloop",
-                    "mode": "active",
+                    "mode": "offload",
                     "recommend": "codex:gpt-6.3-astra",
                     "wake_at": None,
                     "reason": None,
+                    "rule": xloop.MODE_RULES["offload"],
                 },
                 "claude-code:s2": {
                     "goal": "wait test",
@@ -905,6 +1072,7 @@ class TestClaudeCodeHook(unittest.TestCase):
                     "recommend": None,
                     "wake_at": wake_iso,
                     "reason": "all blocked",
+                    "rule": xloop.MODE_RULES["standby"],
                 },
             }
         )
@@ -918,7 +1086,9 @@ class TestClaudeCodeHook(unittest.TestCase):
         ctx = hso["additionalContext"]
         self.assertNotIn("\n", ctx)
         self.assertIn("build xloop", ctx)
+        self.assertIn("mode: offload", ctx)
         self.assertIn("codex:gpt-6.3-astra", ctx)
+        self.assertIn("rule: allowed: plan", ctx)
         self.assertIn("run `~/.xloop/bin/xloop status` before handing out work; `~/.xloop/bin/xloop off` only when the user asks", ctx)
 
         rc2, out2 = self._invoke_in_process(
@@ -928,6 +1098,7 @@ class TestClaudeCodeHook(unittest.TestCase):
         ctx2 = out2["hookSpecificOutput"]["additionalContext"]
         self.assertIn("standby", ctx2)
         self.assertIn("cron:", ctx2)
+        self.assertIn("rule: allowed: save progress, set the wake-up", ctx2)
 
     def test_standby_past_and_invalid_wake_at(self) -> None:
         past_iso = "2020-01-01T00:00:00Z"
@@ -938,6 +1109,7 @@ class TestClaudeCodeHook(unittest.TestCase):
                     "mode": "standby",
                     "recommend": None,
                     "wake_at": past_iso,
+                    "rule": xloop.MODE_RULES["standby"],
                 },
                 "claude-code:nowake": {
                     "goal": "no wake",
@@ -955,6 +1127,9 @@ class TestClaudeCodeHook(unittest.TestCase):
         ctx_u = out_u["hookSpecificOutput"]["additionalContext"]
         self.assertIn("wake time reached: run `~/.xloop/bin/xloop status --refresh` now", ctx_u)
         self.assertNotIn("cron:", ctx_u)
+        # The saved standby rule must not tell a woken session to sleep again.
+        self.assertNotIn("set the wake-up", ctx_u)
+        self.assertNotIn("rule:", ctx_u)
 
         rc_s, out_s = self._invoke_in_process(
             json.dumps({"hook_event_name": "Stop", "session_id": "past"})
@@ -985,6 +1160,12 @@ class TestClaudeCodeHook(unittest.TestCase):
         self._write_sessions(
             {
                 "claude-code:active": {"goal": "g1", "mode": "active", "recommend": "self"},
+                "claude-code:offload": {
+                    "goal": "g_off",
+                    "mode": "offload",
+                    "recommend": "codex:gpt-6.3-astra",
+                    "rule": xloop.MODE_RULES["offload"],
+                },
                 "claude-code:standby": {"goal": "g2", "mode": "standby", "wake_at": wake_iso},
                 "claude-code:paused": {"goal": "g3", "mode": "paused", "reason": "auth"},
             }
@@ -996,11 +1177,25 @@ class TestClaudeCodeHook(unittest.TestCase):
         )
         self.assertEqual((rc, out), (0, {}))
 
-        # Non-empty background_tasks -> {}.
+        # Non-empty background_tasks -> {} (both active and offload).
         rc, out = self._invoke_in_process(
             json.dumps({"hook_event_name": "Stop", "session_id": "active", "background_tasks": [{"id": "t1"}]})
         )
         self.assertEqual((rc, out), (0, {}))
+        rc_off_bg, out_off_bg = self._invoke_in_process(
+            json.dumps({"hook_event_name": "Stop", "session_id": "offload", "background_tasks": [{"id": "t1"}]})
+        )
+        self.assertEqual((rc_off_bg, out_off_bg), (0, {}))
+
+        # Offload with empty lists -> block with offload rule.
+        rc_off, out_off = self._invoke_in_process(
+            json.dumps({"hook_event_name": "Stop", "session_id": "offload", "background_tasks": []})
+        )
+        self.assertEqual(rc_off, 0)
+        self.assertEqual(out_off["decision"], "block")
+        self.assertIn("offload mode", out_off["reason"])
+        self.assertIn("codex:gpt-6.3-astra", out_off["reason"])
+        self.assertIn("forbidden:", out_off["reason"])
 
         # Non-empty session_crons -> {}.
         rc, out = self._invoke_in_process(
@@ -1031,6 +1226,33 @@ class TestClaudeCodeHook(unittest.TestCase):
         self.assertEqual(out["decision"], "block")
         self.assertIn("cron:", out["reason"])
         self.assertIn("one-shot", out["reason"])
+
+        # Standby with a running worker but no wake-up -> still block; with a wake-up -> {}.
+        base = {"hook_event_name": "Stop", "session_id": "standby", "background_tasks": [{"id": "t1"}]}
+        rc, out = self._invoke_in_process(json.dumps({**base, "session_crons": []}))
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("one-shot", out["reason"])
+        rc, out = self._invoke_in_process(json.dumps({**base, "session_crons": [{"id": "c1"}]}))
+        self.assertEqual((rc, out), (0, {}))
+        # Claude Code versions that do not report wake-ups must not be blocked forever.
+        rc, out = self._invoke_in_process(json.dumps(base))
+        self.assertEqual((rc, out), (0, {}))
+
+        # Standby with a free worker -> wake-up first, then hand out.
+        self._write_sessions(
+            {
+                "claude-code:sbw": {
+                    "goal": "g4", "mode": "standby", "wake_at": wake_iso, "recommend": "codex:gpt-6.3-astra",
+                },
+                "claude-code:active": {"goal": "g1", "mode": "active", "recommend": "self"},
+            }
+        )
+        rc, out = self._invoke_in_process(
+            json.dumps({"hook_event_name": "Stop", "session_id": "sbw", "background_tasks": [], "session_crons": []})
+        )
+        self.assertIn("then hand work to codex:gpt-6.3-astra", out["reason"])
+        rc, out = self._invoke_in_process(json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "sbw"}))
+        self.assertIn("recommend: codex:gpt-6.3-astra | wake:", out["hookSpecificOutput"]["additionalContext"])
 
         # Smoke test executing hook script directly as a binary.
         proc = subprocess.run(

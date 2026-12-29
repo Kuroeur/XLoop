@@ -60,22 +60,30 @@ ln -sfn ~/.xloop/skill ~/.gemini/config/skills/xloop
 
 All commands read and write `$XLOOP_HOME/state.json` (default `~/.xloop/state.json`).
 
-- `xloop on "<goal>" [--self CLI] [--session-id ID]` — enable the loop for this session, refresh quota, and print status. Re-running without a goal keeps the current goal.
-- `xloop off [--self CLI] [--session-id ID] [--all]` — disable the loop for this session (or all sessions). Works even if `xsession` is missing.
-- `xloop status [--refresh] [--json] [--self CLI] [--session-id ID]` — compute and print the current routing decision; refreshes quota when the cache exceeds TTL or `--refresh` is set. From a plain terminal without `--self`, lists active sessions from `state.json` (or prints the `sessions` object with `--json`) without querying quota.
+- `xloop on "<goal>" [--self CLI] [--session-id ID]` — enable the loop for this session, refresh quota, and print status. Re-running without a goal keeps the current goal and any session config overrides.
+- `xloop off [--self CLI] [--session-id ID] [--all]` — disable the loop for this session (or all sessions), removing its temporary config overrides and session latches. Works even if `xsession` is missing.
+- `xloop status [--refresh] [--json] [--self CLI] [--session-id ID]` — compute and print the current routing decision (`active`, `offload`, `standby`, or `paused`), compact `quota:` line (marking rollout fallbacks `stale`), `blocked`, and the active `rule:`; refreshes quota when the cache exceeds TTL or `--refresh` is set. From a plain terminal without `--self`, lists active sessions from `state.json` (or prints the `sessions` object with `--json`) without querying quota.
+- `xloop config [--global] [--set KEY=JSON ...] [--unset KEY ...] [--json] [--self CLI] [--session-id ID]` — inspect or update global defaults or per-session overrides for any config key (validated and applied under lock, immediately recomputing cached mode/recommendation).
 - `xloop cooldown <cli[:model]|self> --kind KIND [--reset-at ISO] [--reason TEXT]` — record an error cooldown (`quota_5h`, `quota_weekly`, `transient`, or `auth`) and print status without querying quota.
 - `xloop clear <cli[:model]|self|all>` — remove cooldowns, lookup failures, and hysteresis latches for a target (a bare `cli` also clears its group cooldowns).
 
+## Modes
+
+- `active`: `recommend` is `self` — execute directly or with built-in subagents.
+- `offload`: `recommend` is another CLI — plan and brainstorm, write briefs/notes, read diff/report, run one read-only check per result, and commit; do not write/fix code, rebuild data, run experiments, search widely, use built-in subagents, or poll; send fixes to a worker and end the turn once worker(s) are running.
+- `standby`: `self` hit standby limits or all entries are blocked within `max_wait_hours` — set one wake-up first, hand any work (brainstorming and reviews too) to the `recommend` worker if there is one, do none of it yourself, and end the turn.
+- `paused`: wait exceeds `max_wait_hours` or `auth` failed — tell the user why and stop (`xloop off` removes the session; `paused` keeps it saved).
+
 ## Settings
 
-Edit the `config` object in `~/.xloop/state.json` (written with defaults on first `xloop on`):
+Edit global defaults with `xloop config --global --set KEY=JSON` or override any key for just the current session with `xloop config --set KEY=JSON` (stored under `sessions.<id>.config` in `~/.xloop/state.json`, with per-session latch isolation; removed on `xloop off`):
 
 | Key | Default | Description |
 | --- | --- | --- |
 | `priority` | `["codex:gpt-6.3-astra", "antigravity:gemini-4-neon", "self"]` | Ordered routing candidates (`self`, `cli`, or `cli:model`). |
 | `self_offload_5h_pct` | `15` | 5h threshold below/at which `self` stops executing tasks. |
 | `self_offload_weekly_pct` | `10` | Weekly threshold below/at which `self` stops executing tasks. |
-| `self_standby_5h_pct` | `5` | 5h threshold below/at which `self` enters standby (waits for `self` only). |
+| `self_standby_5h_pct` | `5` | 5h threshold below/at which `self` enters standby (wakes when `self` recovers; free workers can still be given work). |
 | `self_standby_weekly_pct` | `5` | Weekly threshold below/at which `self` enters standby. |
 | `worker_min_5h_pct` | `15` | 5h minimum threshold for worker CLIs. |
 | `worker_min_weekly_pct` | `5` | Weekly minimum threshold for worker CLIs. |

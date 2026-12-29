@@ -29,6 +29,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_parallel_readonly": 3,
 }
 
+MODE_RULES: dict[str, str] = {
+    "active": (
+        "do the next step directly or with built-in subagent; "
+        "run `~/.xloop/bin/xloop status` before handing out work"
+    ),
+    "offload": (
+        "allowed: plan/brainstorm, write briefs/notes, read diff/report, one read-only check per result, commit; "
+        "forbidden: write/fix code or rebuild data, run experiments, search widely, built-in subagents, poll; "
+        "send fixes to worker and end turn once worker(s) are running"
+    ),
+    "standby": (
+        "allowed: save progress, set the wake-up, hand out work (brainstorming and reviews too); "
+        "forbidden: do any of that work yourself, poll; "
+        "set the wake-up first and end turn once worker(s) are running"
+    ),
+    "paused": "tell the user why and stop; session stays saved until fixed or `~/.xloop/bin/xloop off`",
+}
+
+STALE_AFTER_SEC = 1800
+MAX_CONFIG_NUMBER = 1_000_000
+
 VALID_CLIS = ("codex", "antigravity", "claude-code")
 CLI_ALIASES = {"agy": "antigravity"}
 VALID_COOLDOWN_KINDS = ("quota_5h", "quota_weekly", "transient", "auth")
@@ -112,15 +133,116 @@ def default_state() -> dict[str, Any]:
     }
 
 
-def effective_config(state: dict[str, Any]) -> dict[str, Any]:
-    """Merge missing config keys from DEFAULT_CONFIG."""
+def effective_config(state: dict[str, Any], session_key: str | None = None) -> dict[str, Any]:
+    """Merge DEFAULT_CONFIG -> global config -> optional session config overrides."""
     cfg = dict(DEFAULT_CONFIG)
     user_cfg = state.get("config")
     if isinstance(user_cfg, dict):
         cfg.update(user_cfg)
+    if session_key:
+        sessions = state.get("sessions")
+        sess = sessions.get(session_key) if isinstance(sessions, dict) else None
+        sess_cfg = sess.get("config") if isinstance(sess, dict) else None
+        if isinstance(sess_cfg, dict):
+            cfg.update(sess_cfg)
     if not isinstance(cfg.get("backoff_min"), list) or not cfg["backoff_min"]:
         cfg["backoff_min"] = list(DEFAULT_CONFIG["backoff_min"])
     return cfg
+
+
+def _is_number(val: Any) -> bool:
+    """Return True for a usable int or float: no bool, NaN, infinity, or value too large for dates."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and abs(val) <= MAX_CONFIG_NUMBER
+
+
+def validate_config_value(key: str, value: Any, self_cli: str | None = None) -> Any:
+    """Validate a single config key and value, raising XloopError on invalid input."""
+    if key not in DEFAULT_CONFIG:
+        valid = ", ".join(DEFAULT_CONFIG.keys())
+        raise XloopError(f"unknown config key '{key}' (valid: {valid})")
+    if key == "priority":
+        if not isinstance(value, list) or not value:
+            raise XloopError("config 'priority' must be a non-empty JSON list of strings")
+        cli_for_check = self_cli or "claude-code"
+        for item in value:
+            parse_priority_entry(item, cli_for_check)
+        return value
+    if key.endswith("_pct"):
+        if not _is_number(value) or not (0 <= float(value) <= 100):
+            raise XloopError(f"config '{key}' must be a number between 0 and 100")
+        return value
+    if key == "max_wait_hours":
+        if not _is_number(value) or float(value) <= 0:
+            raise XloopError("config 'max_wait_hours' must be a positive number (at most 1000000)")
+        return value
+    if key == "quota_cache_ttl_sec":
+        if not _is_number(value) or float(value) < 0:
+            raise XloopError("config 'quota_cache_ttl_sec' must be a non-negative number (at most 1000000)")
+        return value
+    if key == "backoff_min":
+        if not isinstance(value, list) or not value or not all(_is_number(x) and float(x) > 0 for x in value):
+            raise XloopError("config 'backoff_min' must be a non-empty JSON list of positive numbers (at most 1000000)")
+        return value
+    if key in ("max_parallel_write", "max_parallel_readonly"):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise XloopError(f"config '{key}' must be a positive integer")
+        return value
+    return value
+
+
+def _scope_latches(all_latches: dict[str, Any], session_key: str | None) -> dict[str, Any]:
+    """Extract latches belonging to session_key (or legacy unscoped latches when None)."""
+    scoped: dict[str, Any] = {}
+    if session_key:
+        prefix = f"{session_key}|"
+        for key, val in all_latches.items():
+            if key.startswith(prefix):
+                scoped[key[len(prefix):]] = val
+    else:
+        for key, val in all_latches.items():
+            if key.count("|") == 2:
+                scoped[key] = val
+    return scoped
+
+
+def _merge_scope_latches(
+    all_latches: dict[str, Any],
+    session_key: str | None,
+    updated_scoped: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a new latches dict replacing only the target session's (or unscoped) entries."""
+    merged: dict[str, Any] = {}
+    if session_key:
+        prefix = f"{session_key}|"
+        for key, val in all_latches.items():
+            if not key.startswith(prefix):
+                merged[key] = val
+        for lkey, val in updated_scoped.items():
+            merged[f"{prefix}{lkey}"] = val
+    else:
+        for key, val in all_latches.items():
+            if key.count("|") != 2:
+                merged[key] = val
+        for lkey, val in updated_scoped.items():
+            merged[lkey] = val
+    return merged
+
+
+def _strip_session_latches(all_latches: dict[str, Any], session_key: str) -> dict[str, Any]:
+    """Remove all latches belonging to session_key."""
+    prefix = f"{session_key}|"
+    return {k: v for k, v in all_latches.items() if not k.startswith(prefix)}
+
+
+def _clear_matching_latches(all_latches: dict[str, Any], cli: str, group_id: str | None) -> None:
+    """Remove latches matching cli (or cli:group_id) in both scoped and unscoped keys."""
+    for key in list(all_latches.keys()):
+        inner = key.split("|", 1)[1] if key.count("|") >= 3 else key
+        if group_id is None:
+            if inner.startswith(f"{cli}:") or inner.startswith(f"{cli}|"):
+                all_latches.pop(key, None)
+        elif inner.startswith(f"{cli}:{group_id}|"):
+            all_latches.pop(key, None)
 
 
 def load_state_unlocked(home: Path) -> tuple[dict[str, Any], bool]:
@@ -364,9 +486,9 @@ def record_refresh(state: dict[str, Any], quota_data: dict[str, Any], now: datet
             failures[gkey] = {"count": prev_count + 1, "failed_at": now_iso}
 
 
-def cache_is_stale(state: dict[str, Any], now: datetime) -> bool:
+def cache_is_stale(state: dict[str, Any], now: datetime, session_key: str | None = None) -> bool:
     """Return True if quota_cache is missing or older than quota_cache_ttl_sec."""
-    cfg = effective_config(state)
+    cfg = effective_config(state, session_key)
     cache = state.get("quota_cache")
     if not isinstance(cache, dict):
         return True
@@ -603,14 +725,30 @@ def make_wait_decision(
     }
 
 
-def decide(state: dict[str, Any], self_cli: str, now: datetime) -> dict[str, Any]:
-    """Pure decision function: (state, self_cli, now) -> decision dict."""
+def parallel_limits(cfg: dict[str, Any], eff_5h: float | None) -> dict[str, int]:
+    """Return max_parallel for a worker, throttled to 1/1 when its 5h quota is low."""
+    if eff_5h is not None and eff_5h <= 25.0:
+        return {"write": 1, "readonly": 1}
+    return {
+        "write": int(cfg["max_parallel_write"]),
+        "readonly": int(cfg["max_parallel_readonly"]),
+    }
+
+
+def decide(
+    state: dict[str, Any],
+    self_cli: str,
+    now: datetime,
+    session_key: str | None = None,
+) -> dict[str, Any]:
+    """Pure decision function: (state, self_cli, now, session_key) -> decision dict."""
     self_cli = normalize_cli(self_cli)
-    cfg = effective_config(state)
+    cfg = effective_config(state, session_key)
     quota_data = (state.get("quota_cache") or {}).get("data")
     if not isinstance(quota_data, dict):
         quota_data = {}
-    latches_in = state.get("latches") if isinstance(state.get("latches"), dict) else {}
+    all_latches = state.get("latches") if isinstance(state.get("latches"), dict) else {}
+    latches_in = _scope_latches(all_latches, session_key)
     latches_out: dict[str, Any] = dict(latches_in)
 
     priority_entries = [parse_priority_entry(item, self_cli) for item in cfg.get("priority", [])]
@@ -684,27 +822,35 @@ def decide(state: dict[str, Any], self_cli: str, now: datetime) -> dict[str, Any
         }
         blocked_summary = [sb_item] + [b for b in blocked_summary if b["entry"] != "self"]
         reason = f"self blocked ({'; '.join(sb_reasons_all)})"
-        return make_wait_decision(sb_ready_at, now, cfg, reason, blocked_summary, latches_out)
+        decision = make_wait_decision(
+            sb_ready_at,
+            now,
+            cfg,
+            reason,
+            blocked_summary,
+            _merge_scope_latches(all_latches, session_key, latches_out),
+        )
+        # Low on quota but not cut off: self can still pass work to a free worker.
+        if decision["mode"] == "standby" and not self_cd_blk:
+            for info in evaluated:
+                if not info["blocked"] and not info["entry"]["is_self"]:
+                    decision["recommend"] = info["entry"]["raw"]
+                    decision["max_parallel"] = parallel_limits(cfg, info["eff_5h"])
+                    break
+        return decision
 
     # Step 2: First available entry in priority.
     for info in evaluated:
         if not info["blocked"]:
-            eff_5h = info["eff_5h"]
-            if eff_5h is not None and eff_5h <= 25.0:
-                mp = {"write": 1, "readonly": 1}
-            else:
-                mp = {
-                    "write": int(cfg["max_parallel_write"]),
-                    "readonly": int(cfg["max_parallel_readonly"]),
-                }
+            mode = "active" if info["entry"]["is_self"] else "offload"
             return {
-                "mode": "active",
+                "mode": mode,
                 "recommend": info["entry"]["raw"],
                 "wake_at": None,
                 "reason": None,
-                "max_parallel": mp,
+                "max_parallel": parallel_limits(cfg, info["eff_5h"]),
                 "blocked": blocked_summary,
-                "latches": latches_out,
+                "latches": _merge_scope_latches(all_latches, session_key, latches_out),
             }
 
     # Step 3: Wait for the smallest ready_at over all entries.
@@ -715,14 +861,102 @@ def decide(state: dict[str, Any], self_cli: str, now: datetime) -> dict[str, Any
         if earliest is None
         else "all entries blocked"
     )
-    return make_wait_decision(earliest, now, cfg, pause_reason, blocked_summary, latches_out)
+    return make_wait_decision(
+        earliest,
+        now,
+        cfg,
+        pause_reason,
+        blocked_summary,
+        _merge_scope_latches(all_latches, session_key, latches_out),
+    )
+
+
+def _format_age(seconds: float) -> str:
+    """Format elapsed seconds as compact minutes or hours."""
+    mins = max(1, int(seconds // 60))
+    if mins < 60:
+        return f"{mins}m"
+    hours = round(mins / 60)
+    return f"{max(1, hours)}h"
+
+
+def _quota_group_label(cli: str, group_id: str, self_cli: str, self_grp: str) -> str:
+    """Return short display label for a quota group."""
+    if cli == self_cli and group_id == self_grp:
+        return "self"
+    if cli == "antigravity":
+        return f"agy-{group_id}"
+    if cli == "claude-code":
+        return "claude"
+    return cli
+
+
+def format_quota_line(state: dict[str, Any], self_cli: str, now: datetime) -> str:
+    """Format compact remaining quota summary for status output."""
+    self_cli = normalize_cli(self_cli)
+    self_grp = self_group_for_cli(self_cli)
+    quota_data = (state.get("quota_cache") or {}).get("data")
+    if not isinstance(quota_data, dict):
+        quota_data = {}
+
+    order: list[tuple[str, str]] = [(self_cli, self_grp)]
+    for cli, grp_id in KNOWN_GROUPS:
+        pair = (cli, grp_id)
+        if pair not in order:
+            order.append(pair)
+
+    parts: list[str] = []
+    for cli, grp_id in order:
+        label = _quota_group_label(cli, grp_id, self_cli, self_grp)
+        grp = find_quota_group(quota_data, cli, grp_id)
+        if grp is None:
+            parts.append(f"{label} ?")
+            continue
+        win_bits: dict[str, str] = {}
+        for win in grp.get("windows", []):
+            if not isinstance(win, dict):
+                continue
+            wname = str(win.get("window", "")).strip()
+            if wname not in ("5h", "weekly"):
+                continue
+            reset_at = parse_iso(win.get("reset_at"))
+            is_reset = bool(win.get("reset_passed")) or (reset_at is not None and reset_at <= now)
+            if is_reset:
+                win_bits[wname] = "reset"
+            elif win.get("remaining_pct") is not None:
+                rem = float(win["remaining_pct"])
+                win_bits[wname] = f"{rem:g}%"
+        if not win_bits:
+            parts.append(f"{label} ?")
+            continue
+        segs = []
+        if "5h" in win_bits:
+            segs.append(f"5h {win_bits['5h']}")
+        if "weekly" in win_bits:
+            segs.append(f"wk {win_bits['weekly']}")
+        piece = f"{label} {'/'.join(segs)}"
+
+        cli_entry = quota_data.get(cli) if isinstance(quota_data.get(cli), dict) else {}
+        source = str(cli_entry.get("source") or "")
+        updated_at = parse_iso(cli_entry.get("updated_at"))
+        age_sec = (now - updated_at).total_seconds() if updated_at is not None else None
+        is_stale = ("rollout-" in source) or (age_sec is not None and age_sec > STALE_AFTER_SEC)
+        if is_stale:
+            if age_sec is not None and age_sec >= 60:
+                piece += f" (stale {_format_age(age_sec)})"
+            else:
+                piece += " (stale)"
+        parts.append(piece)
+
+    return "quota: " + " | ".join(parts)
 
 
 def format_status_text(
     session_data: dict[str, Any] | None,
     decision: dict[str, Any],
+    quota_line: str | None = None,
 ) -> str:
-    """Format status output in at most 6 short lines."""
+    """Format concise status output including quota summary and current mode rule."""
     lines: list[str] = []
     if session_data is not None:
         lines.append(f"xloop: on | goal: {session_data.get('goal', '')}")
@@ -732,15 +966,19 @@ def format_status_text(
     mode = decision["mode"]
     rec = decision["recommend"]
     if mode == "active":
-        rec_label = "self (built-in subagent)" if rec == "self" else str(rec)
-        lines.append(f"mode: active | recommend: {rec_label}")
+        lines.append("mode: active | recommend: self (built-in subagent)")
+    elif mode == "offload":
+        lines.append(f"mode: offload | recommend: {rec}")
     elif mode == "standby":
-        lines.append("mode: standby | recommend: none")
+        lines.append(f"mode: standby | recommend: {rec or 'none'}")
     else:
         lines.append(f"mode: paused | reason: {decision.get('reason') or 'paused'}")
 
     mp = decision["max_parallel"]
     lines.append(f"max_parallel: write={mp['write']}, readonly={mp['readonly']}")
+
+    if quota_line:
+        lines.append(quota_line)
 
     blocked = decision.get("blocked") or []
     if blocked:
@@ -757,13 +995,18 @@ def format_status_text(
         local_str, cron = format_local_wake(decision["wake_at"])
         lines.append(f"wake: {local_str} | cron: {cron}")
 
-    return "\n".join(lines[:6])
+    rule = MODE_RULES.get(mode)
+    if rule:
+        lines.append(f"rule: {rule}")
+
+    return "\n".join(lines)
 
 
 def build_status_json(
     session_key: str | None,
     session_data: dict[str, Any] | None,
     decision: dict[str, Any],
+    quota_line: str | None = None,
 ) -> dict[str, Any]:
     """Build JSON payload for status --json."""
     wake_at = decision.get("wake_at")
@@ -779,6 +1022,8 @@ def build_status_json(
         "cron": cron,
         "reason": decision.get("reason"),
         "max_parallel": decision["max_parallel"],
+        "quota_line": quota_line,
+        "rule": MODE_RULES.get(decision["mode"]),
         "blocked": decision["blocked"],
     }
 
@@ -792,6 +1037,7 @@ def save_decision_on_session(
     session["recommend"] = decision["recommend"]
     session["wake_at"] = decision["wake_at"]
     session["reason"] = decision["reason"]
+    session["rule"] = MODE_RULES.get(decision["mode"])
 
 
 def format_session_summary(skey: str, sess: dict[str, Any]) -> str:
@@ -832,16 +1078,16 @@ def cmd_on(args: argparse.Namespace) -> int:
         if not goal:
             raise XloopError("goal is required when turning xloop on for the first time")
     # Validate priority config before refreshing quota.
-    for item in effective_config(pre_state).get("priority", []):
+    for item in effective_config(pre_state, skey).get("priority", []):
         parse_priority_entry(item, self_cli)
 
     quota_data = fetch_quota()
     now = utc_now()
 
-    def _mutate(state: dict[str, Any], _existed: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _mutate(state: dict[str, Any], _existed: bool) -> tuple[dict[str, Any], dict[str, Any], str]:
         state["config"] = effective_config(state)
         record_refresh(state, quota_data, now)
-        decision = decide(state, self_cli, now)
+        decision = decide(state, self_cli, now, session_key=skey)
         state["latches"] = decision["latches"]
         prev_sess = state["sessions"].get(skey)
         enabled_at = (
@@ -849,16 +1095,18 @@ def cmd_on(args: argparse.Namespace) -> int:
             if isinstance(prev_sess, dict) and prev_sess.get("enabled_at")
             else format_iso(now)
         )
-        sess = {
+        sess: dict[str, Any] = {
             "goal": goal,
             "enabled_at": enabled_at,
         }
+        if isinstance(prev_sess, dict) and isinstance(prev_sess.get("config"), dict) and prev_sess["config"]:
+            sess["config"] = dict(prev_sess["config"])
         save_decision_on_session(sess, decision)
         state["sessions"][skey] = sess
-        return (sess, decision)
+        return (sess, decision, format_quota_line(state, self_cli, now))
 
-    sess, decision = update_state(home, _mutate)
-    print(format_status_text(sess, decision))
+    sess, decision, quota_line = update_state(home, _mutate)
+    print(format_status_text(sess, decision, quota_line=quota_line))
     return 0
 
 
@@ -868,6 +1116,9 @@ def cmd_off(args: argparse.Namespace) -> int:
     if args.all:
         def _mutate_all(state: dict[str, Any], _existed: bool) -> None:
             state["sessions"] = {}
+            state["latches"] = {
+                k: v for k, v in state.get("latches", {}).items() if k.count("|") < 3
+            }
 
         update_state(home, _mutate_all, create_if_missing=False)
         print("xloop: off (all sessions)")
@@ -879,6 +1130,7 @@ def cmd_off(args: argparse.Namespace) -> int:
 
     def _mutate_one(state: dict[str, Any], _existed: bool) -> None:
         state["sessions"].pop(skey, None)
+        state["latches"] = _strip_session_latches(state.get("latches", {}), skey)
 
     update_state(home, _mutate_one, create_if_missing=False)
     print("xloop: off")
@@ -905,32 +1157,35 @@ def cmd_status(args: argparse.Namespace) -> int:
     skey = f"{self_cli}:{sid}" if sid else None
 
     pre_state, _ = load_state_unlocked(home)
-    for item in effective_config(pre_state).get("priority", []):
+    for item in effective_config(pre_state, skey).get("priority", []):
         parse_priority_entry(item, self_cli)
 
     now = utc_now()
-    do_refresh = bool(args.refresh) or cache_is_stale(pre_state, now)
+    do_refresh = bool(args.refresh) or cache_is_stale(pre_state, now, session_key=skey)
     quota_data = fetch_quota() if do_refresh else None
     if do_refresh:
         now = utc_now()
 
-    def _mutate(state: dict[str, Any], _existed: bool) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    def _mutate(
+        state: dict[str, Any], _existed: bool
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
         if do_refresh and quota_data is not None:
             record_refresh(state, quota_data, now)
-        decision = decide(state, self_cli, now)
+        active_skey = skey if skey and isinstance(state["sessions"].get(skey), dict) else None
+        decision = decide(state, self_cli, now, session_key=active_skey)
         state["latches"] = decision["latches"]
-        sess = state["sessions"].get(skey) if skey else None
+        sess = state["sessions"].get(active_skey) if active_skey else None
         if isinstance(sess, dict):
             save_decision_on_session(sess, decision)
         else:
             sess = None
-        return (sess, decision)
+        return (sess, decision, format_quota_line(state, self_cli, now))
 
-    sess, decision = update_state(home, _mutate)
+    sess, decision, quota_line = update_state(home, _mutate)
     if args.json:
-        print(json.dumps(build_status_json(skey, sess, decision), indent=2))
+        print(json.dumps(build_status_json(skey, sess, decision, quota_line=quota_line), indent=2))
     else:
-        print(format_status_text(sess, decision))
+        print(format_status_text(sess, decision, quota_line=quota_line))
     return 0
 
 
@@ -1003,8 +1258,11 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
     cli, grp_id, cd_key = parse_target(args.target, self_cli)
     now = utc_now()
 
-    def _mutate(state: dict[str, Any], _existed: bool) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-        cfg = effective_config(state)
+    def _mutate(
+        state: dict[str, Any], _existed: bool
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], str]:
+        active_skey = skey if skey and isinstance(state["sessions"].get(skey), dict) else None
+        cfg = effective_config(state, active_skey)
         prev = state["cooldowns"].get(cd_key)
         prev_until = parse_iso(prev.get("until")) if isinstance(prev, dict) else None
         if isinstance(prev, dict) and prev_until is not None and (now - prev_until) <= timedelta(minutes=60):
@@ -1036,17 +1294,17 @@ def cmd_cooldown(args: argparse.Namespace) -> int:
             "recorded_at": format_iso(now),
         }
 
-        decision = decide(state, self_cli, now)
+        decision = decide(state, self_cli, now, session_key=active_skey)
         state["latches"] = decision["latches"]
-        sess = state["sessions"].get(skey) if skey else None
+        sess = state["sessions"].get(active_skey) if active_skey else None
         if isinstance(sess, dict):
             save_decision_on_session(sess, decision)
         else:
             sess = None
-        return (sess, decision)
+        return (sess, decision, format_quota_line(state, self_cli, now))
 
-    sess, decision = update_state(home, _mutate)
-    print(format_status_text(sess, decision))
+    sess, decision, quota_line = update_state(home, _mutate)
+    print(format_status_text(sess, decision, quota_line=quota_line))
     return 0
 
 
@@ -1075,18 +1333,128 @@ def cmd_clear(args: argparse.Namespace) -> int:
                 for k in list(state[dname].keys()):
                     if k == cli or k.startswith(f"{cli}:"):
                         state[dname].pop(k, None)
-            for k in list(state["latches"].keys()):
-                if k.startswith(f"{cli}:") or k.startswith(f"{cli}|"):
-                    state["latches"].pop(k, None)
         else:
             state["cooldowns"].pop(key, None)
             state["lookup_failures"].pop(key, None)
-            for k in list(state["latches"].keys()):
-                if k.startswith(f"{key}|"):
-                    state["latches"].pop(k, None)
+        _clear_matching_latches(state["latches"], cli, grp_id)
 
     update_state(home, _clear_target, create_if_missing=False)
     print(f"cleared: {key}")
+    return 0
+
+
+def _parse_set_pair(raw: str, self_cli: str | None) -> tuple[str, Any]:
+    """Parse key=json_value for `xloop config --set`."""
+    if "=" not in raw:
+        raise XloopError(f"invalid --set argument '{raw}' (expected key=value)")
+    key, raw_val = raw.split("=", 1)
+    key = key.strip()
+    if key not in DEFAULT_CONFIG:
+        valid = ", ".join(DEFAULT_CONFIG.keys())
+        raise XloopError(f"unknown config key '{key}' (valid: {valid})")
+    try:
+        parsed = json.loads(raw_val)
+    except json.JSONDecodeError as exc:
+        raise XloopError(f"invalid JSON value for '{key}': {raw_val!r} ({exc.msg})") from exc
+    return (key, validate_config_value(key, parsed, self_cli=self_cli))
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    """Handle `xloop config` for global or per-session settings."""
+    home = get_home_dir()
+    is_global = bool(args.is_global)
+    if is_global:
+        self_cli: str | None = None
+        skey: str | None = None
+    else:
+        self_cli, sid = detect_caller(args.self_cli, args.session_id, require_session_id=True)
+        assert sid is not None
+        skey = f"{self_cli}:{sid}"
+
+    updates = [_parse_set_pair(item, self_cli) for item in (args.set_items or [])]
+    unsets: list[str] = []
+    for raw_key in (args.unset_items or []):
+        key = raw_key.strip()
+        if key not in DEFAULT_CONFIG:
+            valid = ", ".join(DEFAULT_CONFIG.keys())
+            raise XloopError(f"unknown config key '{key}' (valid: {valid})")
+        unsets.append(key)
+
+    mutating = bool(updates or unsets)
+    now = utc_now()
+
+    def _run(state: dict[str, Any], _existed: bool) -> dict[str, Any]:
+        if is_global:
+            target_cfg = state.setdefault("config", {})
+        else:
+            assert skey is not None
+            sess = state["sessions"].get(skey)
+            if not isinstance(sess, dict):
+                raise XloopError(
+                    f"session '{skey}' is not active; run `xloop on` first or pass `--global`"
+                )
+            target_cfg = sess.setdefault("config", {})
+
+        if mutating:
+            for key in unsets:
+                target_cfg.pop(key, None)
+            for key, val in updates:
+                target_cfg[key] = val
+            if not is_global and not target_cfg:
+                state["sessions"][skey].pop("config", None)
+                target_cfg = {}
+
+            # Recompute cached decision(s) immediately without running quota subprocesses.
+            if is_global:
+                for sess_key, sess_obj in state["sessions"].items():
+                    if isinstance(sess_obj, dict) and ":" in sess_key:
+                        sess_cli = sess_key.split(":", 1)[0]
+                        if sess_cli in VALID_CLIS:
+                            dec = decide(state, sess_cli, now, session_key=sess_key)
+                            state["latches"] = dec["latches"]
+                            save_decision_on_session(sess_obj, dec)
+            else:
+                assert self_cli is not None and skey is not None
+                dec = decide(state, self_cli, now, session_key=skey)
+                state["latches"] = dec["latches"]
+                save_decision_on_session(state["sessions"][skey], dec)
+
+        global_cfg = state.get("config") if isinstance(state.get("config"), dict) else {}
+        sess_cfg = (
+            state["sessions"][skey].get("config")
+            if (not is_global and skey and isinstance(state["sessions"].get(skey), dict)
+                and isinstance(state["sessions"][skey].get("config"), dict))
+            else {}
+        )
+        eff = effective_config(state, None if is_global else skey)
+        sources: dict[str, str] = {}
+        for key in DEFAULT_CONFIG:
+            if not is_global and key in sess_cfg:
+                sources[key] = "session"
+            elif key in global_cfg:
+                sources[key] = "global"
+            else:
+                sources[key] = "default"
+        return {
+            "scope": "global" if is_global else skey,
+            "config": eff,
+            "sources": sources,
+            "overrides": dict(global_cfg if is_global else sess_cfg),
+        }
+
+    if mutating:
+        result = update_state(home, _run)
+    else:
+        state, _ = load_state_unlocked(home)
+        result = _run(state, True)
+
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        print(f"scope: {result['scope']}")
+        for key in DEFAULT_CONFIG:
+            val_str = json.dumps(result["config"][key])
+            print(f"{key} = {val_str} ({result['sources'][key]})")
     return 0
 
 
@@ -1124,6 +1492,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--self", dest="self_cli", default=None, help="Calling CLI name")
     p_cl.add_argument("--session-id", default=None, help="Session identifier")
 
+    p_cfg = sub.add_parser("config", help="View or update global or per-session config overrides")
+    p_cfg.add_argument("--global", dest="is_global", action="store_true", help="Target global config")
+    p_cfg.add_argument("--set", dest="set_items", action="append", default=[], metavar="KEY=JSON", help="Set config key to JSON value")
+    p_cfg.add_argument("--unset", dest="unset_items", action="append", default=[], metavar="KEY", help="Remove config override")
+    p_cfg.add_argument("--json", action="store_true", help="Output JSON")
+    p_cfg.add_argument("--self", dest="self_cli", default=None, help="Calling CLI name")
+    p_cfg.add_argument("--session-id", default=None, help="Session identifier")
+
     return parser
 
 
@@ -1137,6 +1513,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": cmd_status,
         "cooldown": cmd_cooldown,
         "clear": cmd_clear,
+        "config": cmd_config,
     }
     try:
         return handlers[args.command](args)
