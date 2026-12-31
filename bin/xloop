@@ -40,7 +40,7 @@ MODE_RULES: dict[str, str] = {
         "send fixes to worker and end turn once worker(s) are running"
     ),
     "standby": (
-        "allowed: save progress, set the wake-up, hand out work (brainstorming and reviews too); "
+        "allowed: note progress, set the wake-up, hand out work (brainstorming and reviews too); "
         "forbidden: do any of that work yourself, poll; "
         "set the wake-up first and end turn once worker(s) are running"
     ),

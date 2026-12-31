@@ -24,7 +24,7 @@ Use `~/.xloop/bin/xloop` to keep a session working continuously across CLIs with
   - **Forbidden:** write or fix code, rebuild data/outputs, run experiments, search widely, use built-in subagents, or poll. Send fixes back to a worker.
   - **Waiting:** launch up to `max_parallel` independent background worker(s), then **end the turn immediately** so their completion wakes you.
 - **`mode: standby`**: self is almost out of quota or every CLI is blocked.
-  - **Allowed:** save progress, set the wake-up, and hand out work (brainstorming and reviews too).
+  - **Allowed:** note progress, set the wake-up, and hand out work (brainstorming and reviews too).
   - **Forbidden:** do any of that work yourself, or poll.
   - **Waiting:** set the wake-up first, then **end the turn** once worker(s) are running. If `recommend` is `none`, just end the turn.
 - **`mode: paused`**: tell the user why and stop. Unlike `xloop off`, the session and goal stay saved until fixed or turned off.
@@ -35,7 +35,7 @@ Use `~/.xloop/bin/xloop` to keep a session working continuously across CLIs with
 2. Follow the printed `mode` and `rule`.
 3. Hand tasks to the `recommend` target (`xsession subagent` in `offload` and `standby`).
 4. Review the result (in `offload`: read diff/report + one read-only check; send fixes to a worker).
-5. Note progress (in the mounted `xsession` if one is active) and repeat (or end the turn once background worker(s) are running).
+5. Note progress and repeat (or end the turn once background worker(s) are running).
 
 ## Handing Out Work
 
