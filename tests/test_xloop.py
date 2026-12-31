@@ -1098,7 +1098,7 @@ class TestClaudeCodeHook(unittest.TestCase):
         ctx2 = out2["hookSpecificOutput"]["additionalContext"]
         self.assertIn("standby", ctx2)
         self.assertIn("cron:", ctx2)
-        self.assertIn("rule: allowed: save progress, set the wake-up", ctx2)
+        self.assertIn("rule: allowed: note progress, set the wake-up", ctx2)
 
     def test_standby_past_and_invalid_wake_at(self) -> None:
         past_iso = "2020-01-01T00:00:00Z"
