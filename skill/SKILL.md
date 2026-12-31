@@ -43,21 +43,26 @@ The main agent (you) decides by its own quota whether to hand out work; the prio
 
 - In `mode: active`, work as normal: do the step yourself or use a built-in subagent.
 - In `mode: offload` or `standby`, `xloop status` prints the helper and how to start it:
-  - **`(built-in subagent)`**, such as `claude-code:sonnet:built-in`: start your CLI's own subagent with that model (Claude Code: the Agent tool with `model: "sonnet"`). If your CLI cannot choose the model, use `xsession` instead.
+  - **`(built-in subagent)`**, such as `claude-code:sonnet:built-in`: start your CLI's own subagent with that model. If your CLI cannot choose the model, use `xsession` instead.
   - **`(xsession)`**, such as `codex:gpt-6.3-astra`: split it at the first colon for `--to` and `--model`, and call
   `~/.xsession/bin/xsession --json subagent --to <cli> --model <id> [--effort E] [--write] --cwd DIR --task "..."`
-- In Claude Code, start a worker that may take more than a few minutes as a background command: its completion wakes the session, so end your turn after launching worker(s) instead of polling.
+- If your CLI wakes you when a background task finishes, start long workers that way and end your turn. Otherwise wait for them in one blocking call. Never poll.
 - Respect `max_parallel`: give parallel `--write` workers separate files or git worktrees; run heavy GPU or memory jobs one at a time.
 
 ## Effort Selection
 
 Pick effort per task:
-- `low`: searches, lookups, and summaries.
+- `low`: chores, searches, summaries, and tasks with exact steps.
 - `medium`: normal work (default).
-- `high`: hard code changes or tricky debugging.
+- `high`: hard code changes, tricky debugging, or important reviews.
 - `xhigh`: only after a failure at `high`.
-- **Codex**: pass `--effort <level>`.
-- **Antigravity**: append the level to the model id (e.g. `gemini-4-neon` -> `gemini-4-neon-medium`) and omit `--effort`.
+- `max`: brainstorming when stuck, or a decision that much depends on.
+
+What the user says about effort wins over this list. If a helper does not have the level, use its highest one.
+
+How to pass it depends on how the helper starts:
+- **`(xsession)`**: add `--effort <level>`. For Antigravity models, append the level to the model name instead (`gemini-4-neon` -> `gemini-4-neon-medium`).
+- **`(built-in subagent)`**: use your CLI's own effort setting when starting it, if it has one.
 
 ## Errors and Cooldowns
 
