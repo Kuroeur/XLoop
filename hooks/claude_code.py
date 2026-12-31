@@ -46,6 +46,13 @@ def _one_line(text: Any) -> str:
     return " ".join(str(text or "").split())
 
 
+def _helper_label(recommend: Any) -> str:
+    """Return the recommended helper with the way to start it (as in bin/xloop)."""
+    if not recommend:
+        return "none"
+    return f"{recommend} ({'built-in subagent' if str(recommend).endswith(':built-in') else 'xsession'})"
+
+
 def handle_hook(payload: Any) -> dict[str, Any]:
     """Process parsed hook payload and return JSON response dict."""
     if not isinstance(payload, dict):
@@ -82,14 +89,13 @@ def handle_hook(payload: Any) -> dict[str, Any]:
             detail = "wake time reached: run `~/.xloop/bin/xloop status --refresh` now"
             rule = ""  # the saved rule says to sleep, which no longer applies
         elif mode == "standby" and wake_local:
-            detail = f"recommend: {recommend or 'none'} | wake: {wake_local} (cron: {cron})"
+            detail = f"recommend: {_helper_label(recommend)} | wake: {wake_local} (cron: {cron})"
         elif mode == "paused" and reason_text:
             detail = f"reason: {reason_text}"
-        elif mode == "offload":
-            detail = f"recommend: {str(recommend or 'none')}"
+        elif mode == "active":
+            detail = "work as normal"
         else:
-            rec_label = "self (built-in subagent)" if recommend == "self" else str(recommend or "none")
-            detail = f"recommend: {rec_label}"
+            detail = f"recommend: {_helper_label(recommend)}"
         rule_part = f"rule: {rule} | " if rule else ""
         ctx = (
             f"xloop on | goal: {goal} | mode: {mode} | {detail} | {rule_part}"
@@ -110,7 +116,8 @@ def handle_hook(payload: Any) -> dict[str, Any]:
     has_worker = isinstance(bg_tasks, list) and len(bg_tasks) > 0
     if isinstance(crons, list) and len(crons) > 0:
         return {}
-    # In standby a worker alone is not enough: self may run out before it finishes, so a wake-up
+    # In standby a worker alone is not enough: the main agent may run out before it
+    # finishes, so a wake-up
     # must exist too (unless this Claude Code version does not report wake-ups at all).
     if has_worker and (mode != "standby" or not isinstance(crons, list)):
         return {}
@@ -120,7 +127,7 @@ def handle_hook(payload: Any) -> dict[str, Any]:
             msg = f"the wake time for goal '{goal}' has passed: run `~/.xloop/bin/xloop status --refresh` and follow it"
         elif wake_local and cron:
             then = (
-                f"then hand work to {recommend} and stop once it is running."
+                f"then hand work to {_helper_label(recommend)} and stop once it is running."
                 if recommend and not has_worker
                 else "and then stop."
             )
@@ -136,9 +143,8 @@ def handle_hook(payload: Any) -> dict[str, Any]:
         return {"decision": "block", "reason": msg}
 
     if mode == "offload":
-        rec_label = str(recommend or "none")
         msg = (
-            f"xloop is in offload mode for goal '{goal}'. Recommend: {rec_label}. "
+            f"xloop is in offload mode for goal '{goal}'. Recommend: {_helper_label(recommend)}. "
             f"Run `~/.xloop/bin/xloop status` before handing out work. {rule}"
         ).rstrip()
         return {"decision": "block", "reason": msg}

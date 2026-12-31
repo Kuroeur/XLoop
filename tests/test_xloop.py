@@ -100,8 +100,8 @@ def make_state(
     return state
 
 
-def all_healthy_quota() -> dict:
-    """Return quota data where every CLI group is healthy."""
+def all_healthy_quota(main_weekly: float = 8) -> dict:
+    """Return quota data where every helper is healthy and Claude Code (main) is in the offload range."""
     return {
         "codex": {"groups": [make_group("Codex", 80, 70)]},
         "antigravity": {
@@ -110,12 +110,12 @@ def all_healthy_quota() -> dict:
                 make_group("Claude and GPT models", 80, 70),
             ]
         },
-        "claude-code": {"groups": [make_group("claude-code", 80, 70)]},
+        "claude-code": {"groups": [make_group("claude-code", 80, main_weekly)]},
     }
 
 
 class TestDecidePure(unittest.TestCase):
-    """Tests for the pure decide(state, self_cli, now) function."""
+    """Tests for the pure decide(state, main_cli, now) function."""
 
     def test_priority_order_and_max_parallel(self) -> None:
         q = all_healthy_quota()
@@ -134,11 +134,89 @@ class TestDecidePure(unittest.TestCase):
         # 5h <= 25 throttles max_parallel to 1/1.
         self.assertEqual(d["max_parallel"], {"write": 1, "readonly": 1})
 
-        # Both workers blocked -> falls through to self.
+        # Both helpers blocked -> nobody works, although main still has 8% weekly.
         q["antigravity"]["groups"][0] = make_group("Gemini Models", 10, 70)
         d = xloop.decide(make_state(q), "claude-code", NOW)
-        self.assertEqual(d["mode"], "active")
-        self.assertEqual(d["recommend"], "self")
+        self.assertEqual((d["mode"], d["recommend"]), ("standby", None))
+        self.assertEqual(d["blocked"][0]["entry"], "main")
+
+    def test_main_quota_alone_decides_between_active_and_offload(self) -> None:
+        # Above the threshold main works as normal, whether helpers are free or not.
+        q = all_healthy_quota(main_weekly=70)
+        d = xloop.decide(make_state(q), "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"], d["blocked"]), ("active", None, []))
+        q["codex"]["groups"] = [make_group("Codex", 0, 0)]
+        q["antigravity"]["groups"] = [make_group("Gemini Models", 0, 0)]
+        d = xloop.decide(make_state(q), "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("active", None))
+        # Main's own low 5h quota throttles its parallel subagents.
+        q["claude-code"]["groups"] = [make_group("claude-code", 20, 70)]
+        self.assertEqual(xloop.decide(make_state(q), "claude-code", NOW)["max_parallel"], {"write": 1, "readonly": 1})
+
+        # A threshold of 100 always hands out.
+        d = xloop.decide(make_state(all_healthy_quota(100), config={"main_offload_weekly_pct": 100}), "claude-code", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("offload", "codex:gpt-6.3-astra"))
+
+    def test_built_in_helper_and_its_own_limit(self) -> None:
+        sonnet = "claude-code:sonnet:built-in"
+        cfg = {
+            "priority": ["codex:gpt-6.3-astra", sonnet],
+            "main_offload_weekly_pct": 60,
+            "model_config": {sonnet: {"worker_min_weekly_pct": 20}},
+        }
+
+        def run(weekly: float, codex_weekly: float = 2, main_cli: str = "claude-code", **kw) -> dict:
+            q = all_healthy_quota(weekly)
+            q["codex"]["groups"] = [make_group("Codex", 80, codex_weekly)]
+            return xloop.decide(make_state(q, config={**cfg, **kw}), main_cli, NOW)
+
+        self.assertEqual(run(61)["mode"], "active")
+        self.assertEqual(run(31, codex_weekly=50)["recommend"], "codex:gpt-6.3-astra")
+        for weekly, mode, rec in [
+            (60, "offload", sonnet),
+            (31, "offload", sonnet),
+            (20.1, "offload", sonnet),
+            (20, "standby", None),
+            (5, "standby", None),
+        ]:
+            d = run(weekly)
+            self.assertEqual((d["mode"], d["recommend"]), (mode, rec), weekly)
+        # Without its own limit it runs down to the normal 5%.
+        self.assertEqual(run(6, model_config={})["recommend"], sonnet)
+
+        # Another CLI runs the loop: the built-in entry is skipped, a plain one is not.
+        self.assertEqual(run(80, codex_weekly=50, main_cli="codex", priority=[sonnet])["mode"], "standby")
+        d = run(80, codex_weekly=50, main_cli="codex", priority=[sonnet, "claude-code:sonnet"])
+        self.assertEqual(d["recommend"], "claude-code:sonnet")
+
+        # The latch of one model's own limit does not block another model on the same quota.
+        exact = "claude-code:claude-sonnet-5-6"
+        d = run(8, priority=[sonnet, exact])
+        self.assertEqual(d["recommend"], exact)
+        q = all_healthy_quota(8)
+        d2 = xloop.decide(
+            make_state(q, config={**cfg, "priority": [sonnet, exact]}, latches=d["latches"]), "claude-code", NOW
+        )
+        self.assertEqual(d2["recommend"], exact)
+
+    def test_priority_entry_format(self) -> None:
+        e = xloop.parse_priority_entry("agy:gemini-4-neon:built-in")
+        self.assertEqual((e["raw"], e["built_in"]), ("antigravity:gemini-4-neon:built-in", True))
+        self.assertFalse(xloop.parse_priority_entry("claude-code:claude-sonnet-5-6")["built_in"])
+        self.assertEqual(xloop.helper_label("claude-code:sonnet:built-in"), "claude-code:sonnet:built-in (built-in subagent)")
+        self.assertEqual(xloop.helper_label("codex:gpt-6.3-astra"), "codex:gpt-6.3-astra (xsession)")
+        for bad, msg in [
+            ("self", "no longer a priority entry"),
+            ("claude-code:sonnet:builtin", "expected cli"),
+            ("claude-code:built-in", "needs a model"),
+            ("claude-code:claude-sonnet-5-6:built-in", "exact version"),
+        ]:
+            with self.assertRaisesRegex(xloop.XloopError, msg):
+                xloop.parse_priority_entry(bad)
+
+    def test_old_setting_names_are_refused(self) -> None:
+        with self.assertRaisesRegex(xloop.XloopError, "main_offload_weekly_pct"):
+            xloop.decide(make_state(all_healthy_quota(), config={"self_offload_weekly_pct": 60}), "claude-code", NOW)
 
     def test_either_window_and_boundaries(self) -> None:
         # Worker boundaries: 5h <= 15 blocked, 15.1 ok; weekly <= 5 blocked, 5.1 ok.
@@ -153,8 +231,8 @@ class TestDecidePure(unittest.TestCase):
             d = xloop.decide(make_state(q), "claude-code", NOW)
             self.assertEqual(d["recommend"] == "codex:gpt-6.3-astra", expect_codex)
 
-        # self_offload boundaries: 5h <= 15 blocked, weekly <= 10 blocked.
-        for pct_5h, pct_w, expect_self in [
+        # main_offload boundaries: 5h <= 15 or weekly <= 10 hands out.
+        for pct_5h, pct_w, expect_active in [
             (15, 50, False),
             (15.1, 50, True),
             (50, 10, False),
@@ -162,10 +240,10 @@ class TestDecidePure(unittest.TestCase):
         ]:
             q = all_healthy_quota()
             q["claude-code"]["groups"] = [make_group("claude-code", pct_5h, pct_w)]
-            d = xloop.decide(make_state(q, config={"priority": ["self"]}), "claude-code", NOW)
-            self.assertEqual(d["mode"] == "active", expect_self)
+            d = xloop.decide(make_state(q), "claude-code", NOW)
+            self.assertEqual(d["mode"], "active" if expect_active else "offload")
 
-        # self_standby boundaries: 5h <= 5 or weekly <= 5 triggers standby even when codex is free.
+        # main_standby boundaries: 5h <= 5 or weekly <= 5 triggers standby even when codex is free.
         for pct_5h, pct_w, expect_standby in [
             (5, 50, True),
             (5.1, 50, False),
@@ -177,7 +255,7 @@ class TestDecidePure(unittest.TestCase):
             d = xloop.decide(make_state(q), "claude-code", NOW)
             self.assertEqual(d["mode"] == "standby", expect_standby)
 
-    def test_self_standby_waits_for_self_even_when_codex_free(self) -> None:
+    def test_main_standby_waits_for_main_even_when_codex_free(self) -> None:
         q = all_healthy_quota()
         self_reset = NOW + timedelta(hours=1, minutes=20)
         q["claude-code"]["groups"] = [make_group("claude-code", 4, 80, reset_5h=iso(self_reset))]
@@ -186,7 +264,7 @@ class TestDecidePure(unittest.TestCase):
         self.assertEqual(d["recommend"], "codex:gpt-6.3-astra")
         self.assertEqual(d["wake_at"], iso(self_reset + timedelta(minutes=1)))
 
-    def test_standby_recommends_free_worker_only_while_self_can_act(self) -> None:
+    def test_standby_recommends_free_worker_only_while_main_can_act(self) -> None:
         q = all_healthy_quota()
         q["claude-code"]["groups"] = [make_group("claude-code", 4, 70)]
         d = xloop.decide(make_state(q), "claude-code", NOW)
@@ -222,18 +300,19 @@ class TestDecidePure(unittest.TestCase):
         d = xloop.decide(state, "claude-code", NOW)
         self.assertEqual((d["mode"], d["recommend"]), ("paused", None))
 
-    def test_unknown_self_does_not_trigger_standby(self) -> None:
+    def test_unknown_main_does_not_trigger_standby(self) -> None:
         q = all_healthy_quota()
         q["claude-code"] = {"groups": []}
         d = xloop.decide(make_state(q), "claude-code", NOW)
         self.assertEqual(d["mode"], "offload")
         self.assertEqual(d["recommend"], "codex:gpt-6.3-astra")
 
-        # When priority is only self and self is unknown, self is unavailable (not active).
-        d2 = xloop.decide(make_state(q, config={"priority": ["self"]}), "claude-code", NOW)
+        # No free helper and main unknown: main does not count as available.
+        q["codex"] = {"groups": []}
+        d2 = xloop.decide(make_state(q, config={"priority": ["codex:gpt-6.3-astra"]}), "claude-code", NOW)
         self.assertEqual(d2["mode"], "standby")
 
-    def test_self_between_limits_with_no_workers_waits_for_earliest(self) -> None:
+    def test_main_between_limits_with_no_workers_waits_for_earliest(self) -> None:
         q = all_healthy_quota()
         codex_reset = NOW + timedelta(hours=1, minutes=5)
         agy_reset = NOW + timedelta(hours=3)
@@ -305,7 +384,7 @@ class TestDecidePure(unittest.TestCase):
     def test_missing_reset_at_defaults_to_now_plus_30m(self) -> None:
         q = {
             "codex": {"groups": [make_group("Codex", 10, 80, reset_5h="")]},
-            "claude-code": {"groups": [make_group("claude-code", 80, 80)]},
+            "claude-code": {"groups": [make_group("claude-code", 80, 8)]},
         }
         d = xloop.decide(make_state(q, config={"priority": ["codex:gpt-6.3-astra"]}), "claude-code", NOW)
         self.assertEqual(d["mode"], "standby")
@@ -340,43 +419,27 @@ class TestDecidePure(unittest.TestCase):
             with self.assertRaises(xloop.XloopError):
                 xloop.decide(make_state(q, config={"priority": [bad]}), "claude-code", NOW)
 
-    def test_self_listed_under_own_cli_name(self) -> None:
-        # Codex as self: codex:gpt-6.3-astra equals self's CLI+group -> uses self_offload weekly limit (10%).
+    def test_helper_on_the_main_agents_own_cli(self) -> None:
+        # Codex runs the loop: at 8% weekly it hands out (<=10), and its own model is a normal helper (>5).
+        cfg = {"priority": ["codex:gpt-6.3-astra", "antigravity:gemini-4-neon"]}
         q = all_healthy_quota()
-        q["codex"]["groups"] = [make_group("Codex", 80, 8)]  # >5 worker, <=10 self_offload!
-        d = xloop.decide(
-            make_state(q, config={"priority": ["codex:gpt-6.3-astra", "antigravity:gemini-4-neon"]}),
-            "codex",
-            NOW,
-        )
-        self.assertEqual(d["recommend"], "antigravity:gemini-4-neon")
-
-        # When healthy, recommends "self".
+        q["codex"]["groups"] = [make_group("Codex", 80, 8)]
+        d = xloop.decide(make_state(q, config=cfg), "codex", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("offload", "codex:gpt-6.3-astra"))
         q["codex"]["groups"] = [make_group("Codex", 80, 50)]
-        d2 = xloop.decide(
-            make_state(q, config={"priority": ["codex:gpt-6.3-astra", "antigravity:gemini-4-neon"]}),
-            "codex",
-            NOW,
-        )
-        self.assertEqual(d2["recommend"], "self")
+        self.assertEqual(xloop.decide(make_state(q, config=cfg), "codex", NOW)["mode"], "active")
 
-        # Antigravity as self: Gemini group is self, Claude group is worker.
+        # Antigravity runs the loop: its Gemini quota decides, its Claude quota is separate.
         q["antigravity"]["groups"] = [
-            make_group("Gemini Models", 80, 8),  # blocked as self_offload (<=10)
-            make_group("Claude and GPT models", 80, 8),  # allowed as worker (>5)
+            make_group("Gemini Models", 12, 80),
+            make_group("Claude and GPT models", 80, 8),
         ]
-        d3 = xloop.decide(
-            make_state(
-                q,
-                config={"priority": ["antigravity:gemini-4-neon", "antigravity:claude-sonnet-4"]},
-            ),
-            "antigravity",
-            NOW,
-        )
-        self.assertEqual(d3["recommend"], "antigravity:claude-sonnet-4")
+        cfg = {"priority": ["antigravity:gemini-4-neon", "antigravity:claude-sonnet-4"]}
+        d = xloop.decide(make_state(q, config=cfg), "antigravity", NOW)
+        self.assertEqual((d["mode"], d["recommend"]), ("offload", "antigravity:claude-sonnet-4"))
 
     def test_unknown_lookup_backoff(self) -> None:
-        q = {"claude-code": {"groups": [make_group("claude-code", 80, 80)]}}
+        q = {"claude-code": {"groups": [make_group("claude-code", 80, 8)]}}
         for count, expected_min in [(1, 5), (2, 15), (3, 30), (5, 30)]:
             lf = {"codex:codex": {"count": count, "failed_at": iso(NOW)}}
             d = xloop.decide(
@@ -406,11 +469,21 @@ class TestDecidePure(unittest.TestCase):
         self.assertEqual(d_exp["mode"], "offload")
         self.assertEqual(d_exp["recommend"], "codex:gpt-6.3-astra")
 
-        # Auth cooldown on only entry -> paused.
+        # Auth cooldown on the only helper -> wait for main itself; paused if main also needs a login.
+        d_wait = xloop.decide(
+            make_state(
+                q,
+                config={"priority": ["codex:gpt-6.3-astra"]},
+                cooldowns={"codex": {"kind": "auth", "until": None}},
+            ),
+            "claude-code",
+            NOW,
+        )
+        self.assertEqual((d_wait["mode"], d_wait["wake_at"]), ("standby", iso(NOW + timedelta(hours=6, minutes=1))))
         state_auth = make_state(
             q,
             config={"priority": ["codex:gpt-6.3-astra"]},
-            cooldowns={"codex": {"kind": "auth", "until": None}},
+            cooldowns={k: {"kind": "auth", "until": None} for k in ("codex", "claude-code")},
         )
         d_auth = xloop.decide(state_auth, "claude-code", NOW)
         self.assertEqual(d_auth["mode"], "paused")
@@ -427,6 +500,7 @@ class TestDecidePure(unittest.TestCase):
 
     def test_over_max_wait_hours_pauses(self) -> None:
         q = all_healthy_quota()
+        q["claude-code"]["groups"] = [make_group("claude-code", 80, 8, reset_weekly=iso(NOW + timedelta(days=3)))]
         far = NOW + timedelta(hours=12, minutes=1)
         q["codex"]["groups"] = [make_group("Codex", 5, 50, reset_5h=iso(far))]
         d = xloop.decide(make_state(q, config={"priority": ["codex:gpt-6.3-astra"]}), "claude-code", NOW)
@@ -556,10 +630,10 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         # Undetectable caller on non-status commands still exits 1.
         r_no_on = self._run("on", "g")
         self.assertEqual(r_no_on.returncode, 1)
-        self.assertIn("--self", r_no_on.stderr)
+        self.assertIn("--main", r_no_on.stderr)
         r_no_off = self._run("off")
         self.assertEqual(r_no_off.returncode, 1)
-        self.assertIn("--self", r_no_off.stderr)
+        self.assertIn("--main", r_no_off.stderr)
 
         # Plain-terminal status with no state prints no active sessions, exit 0, no quota lookup.
         r_empty = self._run("status")
@@ -577,7 +651,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         self.assertEqual(r_on.returncode, 0, r_on.stderr)
         self.assertIn("xloop: on | goal: ship v1", r_on.stdout)
         self.assertIn("mode: offload | recommend: codex:gpt-6.3-astra", r_on.stdout)
-        self.assertIn("quota: self 5h 80%/wk 70%", r_on.stdout)
+        self.assertIn("quota: main 5h 80%/wk 8%", r_on.stdout)
         self.assertIn("rule: allowed: plan", r_on.stdout)
         saved = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(saved["sessions"]["claude-code:s1"]["rule"], xloop.MODE_RULES["offload"])
@@ -611,7 +685,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         self.assertTrue(payload["active"])
         self.assertEqual(payload["mode"], "offload")
         self.assertEqual(payload["recommend"], "codex:gpt-6.3-astra")
-        self.assertIn("self 5h 80%/wk 70%", payload["quota_line"])
+        self.assertIn("main 5h 80%/wk 8%", payload["quota_line"])
         self.assertIn("allowed: plan", payload["rule"])
 
         # status --refresh calls xsession.
@@ -639,7 +713,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
             "claude-code:1234567890abcdef": {
                 "goal": "ship v1",
                 "mode": "active",
-                "recommend": "codex:gpt-6.3-astra",
+                "recommend": None,
                 "wake_at": None,
                 "reason": None,
             },
@@ -671,7 +745,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
             lines,
             [
                 "antigravity:short | paused | auth expired | fix auth",
-                "claude-code:12345678 | active | codex:gpt-6.3-astra | ship v1",
+                "claude-code:12345678 | active | work as normal | ship v1",
                 f"codex:abcdef12 | standby | wake {wake_local} | wait task",
             ],
         )
@@ -693,7 +767,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
                     make_group("Claude and GPT models", 80, 80, reset_weekly=future_w_c),
                 ]
             },
-            "claude-code": {"groups": [make_group("claude-code", 80, 80)]},
+            "claude-code": {"groups": [make_group("claude-code", 80, 8)]},
         }
         self._set_quota(q)
         env = {"CLAUDE_CODE_SESSION_ID": "s1"}
@@ -715,7 +789,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         # Whole-CLI quota_weekly picks latest weekly reset_at across antigravity's groups.
         r_cd2 = self._run("cooldown", "antigravity", "--kind", "quota_weekly", env_extra=env)
         self.assertEqual(r_cd2.returncode, 0, r_cd2.stderr)
-        self.assertIn("self (built-in subagent)", r_cd2.stdout)
+        self.assertIn("mode: standby | recommend: none", r_cd2.stdout)
         state = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
         self.assertEqual(state["cooldowns"]["antigravity"]["until"], future_w_c)
 
@@ -745,6 +819,23 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         self.assertNotIn("antigravity", s_clr["cooldowns"])
         self.assertNotIn("antigravity:claude", s_clr["cooldowns"])
         self.assertIn("codex", s_clr["cooldowns"])
+
+        # `main` is the main agent; a one-off failure of a helper on the same quota does not block main.
+        sonnet = "claude-code:sonnet:built-in"
+        for target, kind, key in [
+            (sonnet, "transient", sonnet),
+            (sonnet, "quota_5h", "claude-code:claude-code"),
+            ("main", "transient", "claude-code:claude-code"),
+        ]:
+            r_m = self._run("cooldown", target, "--kind", kind, "--reset-at", explicit, env_extra=env)
+            self.assertEqual(r_m.returncode, 0, r_m.stderr)
+            s_m = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
+            self.assertIn(key, s_m["cooldowns"])
+            self.assertEqual("main agent blocked" in str(s_m["sessions"]["claude-code:s1"]["reason"]), key != sonnet)
+            self.assertEqual(self._run("clear", target, env_extra=env).returncode, 0)
+            s_m = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
+            self.assertNotIn(key, s_m["cooldowns"])
+        self.assertEqual(self._run("cooldown", "self", "--kind", "transient", env_extra=env).returncode, 1)
 
         # clear all removes everything.
         self.assertEqual(self._run("clear", "all", env_extra=env).returncode, 0)
@@ -819,7 +910,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
     def test_concurrent_on_loses_no_session_and_off_all(self) -> None:
         procs = [
             subprocess.Popen(
-                [sys.executable, str(XLOOP_BIN), "on", f"goal {i}", "--self", "claude-code", "--session-id", f"s{i}"],
+                [sys.executable, str(XLOOP_BIN), "on", f"goal {i}", "--main", "claude-code", "--session-id", f"s{i}"],
                 env=self._env(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -850,8 +941,8 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         state_path.write_text(corrupt, encoding="utf-8")
 
         for cmd in [
-            ("status", "--self", "claude-code"),
-            ("on", "g", "--self", "claude-code", "--session-id", "s1"),
+            ("status", "--main", "claude-code"),
+            ("on", "g", "--main", "claude-code", "--session-id", "s1"),
             ("off", "--all"),
             ("clear", "all"),
         ]:
@@ -866,7 +957,7 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         q["codex"]["groups"][0]["windows"][0]["reset_passed"] = True
         q["antigravity"]["groups"] = [make_group("Gemini Models", 94.6, 61.6)]
         line = xloop.format_quota_line(make_state(q), "claude-code", NOW)
-        self.assertIn("self 5h 80%/wk 70%", line)
+        self.assertIn("main 5h 80%/wk 8%", line)
         self.assertIn("codex 5h reset/wk 70% (stale 2h)", line)
         self.assertIn("agy-gemini 5h 94.6%/wk 61.6%", line)
         self.assertIn("agy-claude ?", line)
@@ -896,14 +987,12 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         self.assertEqual(self._run("on", "goal b", env_extra=env_b).returncode, 0)
         calls = self._call_count()
 
-        # Both sessions start in global config; override session A to self-first with weekly offload=70
-        # and parallel=1/1 -> weekly 62% <= 70% immediately skips self and switches to offload.
+        # Both sessions start in global config; override session A with weekly offload=70
+        # and parallel=1/1 -> weekly 62% <= 70% immediately switches it to offload.
         r_cfg = self._run(
             "config",
             "--set",
-            'priority=["self", "codex:gpt-6.3-astra"]',
-            "--set",
-            "self_offload_weekly_pct=70",
+            "main_offload_weekly_pct=70",
             "--set",
             "max_parallel_write=1",
             "--set",
@@ -912,43 +1001,69 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         )
         self.assertEqual(r_cfg.returncode, 0, r_cfg.stderr)
         self.assertEqual(self._call_count(), calls)
-        self.assertIn("self_offload_weekly_pct = 70 (session)", r_cfg.stdout)
+        self.assertIn("main_offload_weekly_pct = 70 (session)", r_cfg.stdout)
 
         st_a = json.loads(self._run("status", "--json", env_extra=env_a).stdout)
         self.assertEqual(st_a["mode"], "offload")
         self.assertEqual(st_a["recommend"], "codex:gpt-6.3-astra")
         self.assertEqual(st_a["max_parallel"], {"write": 1, "readonly": 1})
 
-        # Set session B to self-first WITHOUT raising weekly offload -> must stay active (not polluted by A's latch).
-        self.assertEqual(
-            self._run("config", "--set", 'priority=["self", "codex:gpt-6.3-astra"]', env_extra=env_b).returncode,
-            0,
-        )
+        # Session B keeps the default threshold -> must stay active (not polluted by A's latch).
         st_b = json.loads(self._run("status", "--json", env_extra=env_b).stdout)
         self.assertEqual(st_b["mode"], "active")
-        self.assertEqual(st_b["recommend"], "self")
+        self.assertIsNone(st_b["recommend"])
         self.assertEqual(st_b["max_parallel"], {"write": 2, "readonly": 3})
 
         # Verify latches are scoped separately in state.json.
         raw_state = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
-        self.assertIn("claude-code:sa|claude-code:claude-code|weekly|self_offload", raw_state["latches"])
-        self.assertNotIn("claude-code:sb|claude-code:claude-code|weekly|self_offload", raw_state["latches"])
+        self.assertIn("claude-code:sa|claude-code:claude-code|weekly|main_offload", raw_state["latches"])
+        self.assertNotIn("claude-code:sb|claude-code:claude-code|weekly|main_offload", raw_state["latches"])
 
         # Re-running `xloop on` keeps session A's overrides.
         self.assertEqual(self._run("on", "updated goal a", env_extra=env_a).returncode, 0)
         cfg_a = json.loads(self._run("config", "--json", env_extra=env_a).stdout)
-        self.assertEqual(cfg_a["config"]["self_offload_weekly_pct"], 70)
-        self.assertEqual(cfg_a["sources"]["self_offload_weekly_pct"], "session")
+        self.assertEqual(cfg_a["config"]["main_offload_weekly_pct"], 70)
+        self.assertEqual(cfg_a["sources"]["main_offload_weekly_pct"], "session")
 
         # --unset falls back to global/default.
-        self.assertEqual(self._run("config", "--unset", "self_offload_weekly_pct", env_extra=env_a).returncode, 0)
-        self.assertEqual(self._run("clear", "self", env_extra=env_a).returncode, 0)
+        self.assertEqual(self._run("config", "--unset", "main_offload_weekly_pct", env_extra=env_a).returncode, 0)
+        self.assertEqual(self._run("clear", "main", env_extra=env_a).returncode, 0)
         st_a2 = json.loads(self._run("status", "--json", env_extra=env_a).stdout)
         self.assertEqual(st_a2["mode"], "active")
 
+        # model_config: own limits per model, checked for unknown models and settings.
+        lst = 'priority=["codex:gpt-6.3-astra", "claude-code:sonnet:built-in"]'
+        for cfg, ok in [
+            ('model_config={"claude-code:sonnet:built-in": {"worker_min_weekly_pct": 20}}', True),
+            ('model_config={"claude-code:sonet:built-in": {"worker_min_weekly_pct": 20}}', False),
+            ('model_config={"claude-code:haiku:built-in": {"worker_min_weekly_pct": 20}}', False),
+            ('model_config={"claude-code:sonnet:built-in": {"worker_min_weekly_pc": 20}}', False),
+            ('model_config={"claude-code:sonnet:built-in": {"worker_min_weekly_pct": 120}}', False),
+            ('model_config={"claude-code:sonnet:built-in": 20}', False),
+            ('model_config=[]', False),
+            ('priority=["codex:gpt-6.3-astra", "self"]', False),
+        ]:
+            r_mc = self._run("config", "--set", lst, "--set", cfg, env_extra=env_a)
+            self.assertEqual(r_mc.returncode, 0 if ok else 1, cfg + r_mc.stderr)
+        saved = json.loads((self.home / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["config"]["model_config"], {})
+        self.assertEqual(
+            saved["sessions"]["claude-code:sa"]["config"]["model_config"],
+            {"claude-code:sonnet:built-in": {"worker_min_weekly_pct": 20}},
+        )
+
+        # Old setting names stop with a message and can be removed.
+        saved["config"]["self_offload_weekly_pct"] = 60
+        (self.home / "state.json").write_text(json.dumps(saved), encoding="utf-8")
+        r_old = self._run("status", env_extra=env_b)
+        self.assertEqual(r_old.returncode, 1)
+        self.assertIn("main_offload_weekly_pct", r_old.stderr)
+        self.assertEqual(self._run("config", "--global", "--unset", "self_offload_weekly_pct").returncode, 0)
+        self.assertEqual(self._run("status", env_extra=env_b).returncode, 0)
+
         # Invalid key or value exits 1.
         self.assertEqual(self._run("config", "--set", "bogus=1", env_extra=env_a).returncode, 1)
-        self.assertEqual(self._run("config", "--set", "self_offload_weekly_pct=150", env_extra=env_a).returncode, 1)
+        self.assertEqual(self._run("config", "--set", "main_offload_weekly_pct=150", env_extra=env_a).returncode, 1)
         self.assertEqual(self._run("config", "--set", "max_parallel_write=0", env_extra=env_a).returncode, 1)
         self.assertEqual(self._run("config", "--set", "max_parallel_write=true", env_extra=env_a).returncode, 1)
         self.assertEqual(self._run("config", "--set", 'priority=["antigravity"]', env_extra=env_a).returncode, 1)
@@ -1159,7 +1274,7 @@ class TestClaudeCodeHook(unittest.TestCase):
         wake_iso = "2030-01-01T12:15:00Z"
         self._write_sessions(
             {
-                "claude-code:active": {"goal": "g1", "mode": "active", "recommend": "self"},
+                "claude-code:active": {"goal": "g1", "mode": "active", "recommend": None},
                 "claude-code:offload": {
                     "goal": "g_off",
                     "mode": "offload",
@@ -1244,15 +1359,27 @@ class TestClaudeCodeHook(unittest.TestCase):
                 "claude-code:sbw": {
                     "goal": "g4", "mode": "standby", "wake_at": wake_iso, "recommend": "codex:gpt-6.3-astra",
                 },
-                "claude-code:active": {"goal": "g1", "mode": "active", "recommend": "self"},
+                "claude-code:active": {"goal": "g1", "mode": "active", "recommend": None},
             }
         )
         rc, out = self._invoke_in_process(
             json.dumps({"hook_event_name": "Stop", "session_id": "sbw", "background_tasks": [], "session_crons": []})
         )
-        self.assertIn("then hand work to codex:gpt-6.3-astra", out["reason"])
+        self.assertIn("then hand work to codex:gpt-6.3-astra (xsession)", out["reason"])
         rc, out = self._invoke_in_process(json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "sbw"}))
-        self.assertIn("recommend: codex:gpt-6.3-astra | wake:", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("recommend: codex:gpt-6.3-astra (xsession) | wake:", out["hookSpecificOutput"]["additionalContext"])
+
+        # Built-in helper and active mode say what to do.
+        self._write_sessions(
+            {
+                "claude-code:bi": {"goal": "g5", "mode": "offload", "recommend": "claude-code:sonnet:built-in"},
+                "claude-code:active": {"goal": "g1", "mode": "active", "recommend": None},
+            }
+        )
+        rc, out = self._invoke_in_process(json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "bi"}))
+        self.assertIn("claude-code:sonnet:built-in (built-in subagent)", out["hookSpecificOutput"]["additionalContext"])
+        rc, out = self._invoke_in_process(json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "active"}))
+        self.assertIn("mode: active | work as normal", out["hookSpecificOutput"]["additionalContext"])
 
         # Smoke test executing hook script directly as a binary.
         proc = subprocess.run(
