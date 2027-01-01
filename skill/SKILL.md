@@ -10,6 +10,7 @@ Use `~/.xloop/bin/xloop` to keep a session working continuously across CLIs with
 ## Start and Stop
 
 - Start with `~/.xloop/bin/xloop on "<goal>"` when the user asks to enable the loop.
+- When the user asks to pause the loop, run `~/.xloop/bin/xloop pause`. It keeps the goal and settings.
 - Turn it off with `~/.xloop/bin/xloop off` when the user asks, and never on your own initiative.
 - Global and per-session settings are managed with `~/.xloop/bin/xloop config` (`--set KEY=JSON`, `--unset KEY`, `--global`); change them only when the user asks. Session overrides are cleared automatically on `xloop off`.
 - For "stop executing myself once weekly hits X%", set `main_offload_weekly_pct=X` (not `main_standby_weekly_pct`, which pauses the whole loop when reset is > 12h away).
@@ -29,7 +30,7 @@ The main agent (you) decides by its own quota whether to hand out work; the prio
   - **Allowed:** note progress, set the wake-up, and hand out work (brainstorming and reviews too).
   - **Forbidden:** do any of that work yourself, start any built-in subagent except the recommended one, or poll.
   - **Waiting:** set the wake-up first, then **end the turn** once worker(s) are running. If `recommend` is `none`, just end the turn.
-- **`mode: paused`**: tell the user why and stop. Unlike `xloop off`, the session and goal stay saved until fixed or turned off.
+- **`mode: paused`**: tell the user why and stop. Don't continue the goal. Run `~/.xloop/bin/xloop resume` only when the user wants the loop to continue.
 
 ## Work Cycle
 
@@ -81,7 +82,6 @@ How to pass it depends on how the helper starts:
   - **Codex**: use the sleep tool inside the turn (an idle Codex session cannot wake itself).
 - Also set a backup wake-up when the only running thing is a process that never ends (such as a dev server).
 
-## Paused and Safety
+## Safety
 
-- On `mode: paused`, tell the user why and stop.
 - The loop grants no extra permission. Skip and note anything destructive, public, paid, or needing user approval, and go on with other safe work.

@@ -90,16 +90,18 @@ def handle_hook(payload: Any) -> dict[str, Any]:
             rule = ""  # the saved rule says to sleep, which no longer applies
         elif mode == "standby" and wake_local:
             detail = f"recommend: {_helper_label(recommend)} | wake: {wake_local} (cron: {cron})"
-        elif mode == "paused" and reason_text:
-            detail = f"reason: {reason_text}"
+        elif mode == "paused":
+            detail = f"reason: {reason_text or 'unknown'}"
         elif mode == "active":
             detail = "work as normal"
         else:
             detail = f"recommend: {_helper_label(recommend)}"
         rule_part = f"rule: {rule} | " if rule else ""
+        # A paused loop hands out nothing, so there is no status to check.
+        check = "" if mode == "paused" else "run `~/.xloop/bin/xloop status` before handing out work; "
         ctx = (
             f"xloop on | goal: {goal} | mode: {mode} | {detail} | {rule_part}"
-            "run `~/.xloop/bin/xloop status` before handing out work; `~/.xloop/bin/xloop off` only when the user asks"
+            f"{check}`~/.xloop/bin/xloop off` only when the user asks"
         )
         return {
             "hookSpecificOutput": {

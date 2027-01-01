@@ -46,7 +46,10 @@ MODE_RULES: dict[str, str] = {
         "forbidden: do any of that work yourself, start any built-in subagent except the recommended one, poll; "
         "set the wake-up first and end turn once worker(s) are running"
     ),
-    "paused": "tell the user why and stop; session stays saved until fixed or `~/.xloop/bin/xloop off`",
+    "paused": (
+        "tell the user why and stop; don't continue the goal; "
+        "run `~/.xloop/bin/xloop resume` only when the user wants the loop to continue"
+    ),
 }
 
 STALE_AFTER_SEC = 1800
@@ -743,6 +746,19 @@ def compute_wake_at(ready_at: datetime, now: datetime) -> datetime:
     return target
 
 
+def paused_decision(reason: str, blocked_summary: list[dict[str, Any]], latches: dict[str, Any]) -> dict[str, Any]:
+    """Construct a paused decision."""
+    return {
+        "mode": "paused",
+        "recommend": None,
+        "wake_at": None,
+        "reason": reason,
+        "max_parallel": {"write": 1, "readonly": 1},
+        "blocked": blocked_summary,
+        "latches": latches,
+    }
+
+
 def make_wait_decision(
     ready_at: datetime | None,
     now: datetime,
@@ -754,25 +770,10 @@ def make_wait_decision(
     """Construct a standby or paused decision from a target ready_at."""
     max_wait = timedelta(hours=float(cfg["max_wait_hours"]))
     if ready_at is None:
-        return {
-            "mode": "paused",
-            "recommend": None,
-            "wake_at": None,
-            "reason": pause_reason,
-            "max_parallel": {"write": 1, "readonly": 1},
-            "blocked": blocked_summary,
-            "latches": latches_out,
-        }
+        return paused_decision(pause_reason, blocked_summary, latches_out)
     if (ready_at - now) > max_wait:
-        return {
-            "mode": "paused",
-            "recommend": None,
-            "wake_at": None,
-            "reason": f"wait exceeds max_wait_hours ({cfg['max_wait_hours']}h)",
-            "max_parallel": {"write": 1, "readonly": 1},
-            "blocked": blocked_summary,
-            "latches": latches_out,
-        }
+        reason = f"wait exceeds max_wait_hours ({cfg['max_wait_hours']}h)"
+        return paused_decision(reason, blocked_summary, latches_out)
     wake = compute_wake_at(ready_at, now)
     return {
         "mode": "standby",
@@ -814,6 +815,11 @@ def decide(
     all_latches = state.get("latches") if isinstance(state.get("latches"), dict) else {}
     latches_in = _scope_latches(all_latches, session_key)
     latches_out: dict[str, Any] = dict(latches_in)
+
+    # A paused session stays paused, whatever the quotas say, until `xloop resume` or `xloop on`.
+    session = state["sessions"].get(session_key) if session_key else None
+    if isinstance(session, dict) and session.get("mode") == "paused":
+        return paused_decision(str(session.get("reason") or "paused"), [], dict(all_latches))
 
     # Helpers in priority order. A built-in subagent exists only inside its own CLI.
     helpers: list[dict[str, Any]] = []
@@ -1125,9 +1131,11 @@ def cmd_on(args: argparse.Namespace) -> int:
     def _mutate(state: dict[str, Any], _existed: bool) -> tuple[dict[str, Any], dict[str, Any], str]:
         state["config"] = effective_config(state)
         record_refresh(state, quota_data, now)
+        prev_sess = state["sessions"].get(skey)
+        if isinstance(prev_sess, dict):
+            prev_sess.pop("mode", None)  # turning the loop on ends a pause
         decision = decide(state, main_cli, now, session_key=skey)
         state["latches"] = decision["latches"]
-        prev_sess = state["sessions"].get(skey)
         enabled_at = (
             prev_sess.get("enabled_at")
             if isinstance(prev_sess, dict) and prev_sess.get("enabled_at")
@@ -1146,6 +1154,34 @@ def cmd_on(args: argparse.Namespace) -> int:
     sess, decision, quota_line = update_state(home, _mutate)
     print(format_status_text(sess, decision, quota_line=quota_line))
     return 0
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    """Handle `xloop pause`: keep goal and settings, and stop the loop until `xloop resume`."""
+    main_cli, sid = detect_caller(args.main_cli, args.session_id, require_session_id=True)
+    skey = f"{main_cli}:{sid}"
+
+    def _mutate(state: dict[str, Any], _existed: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+        sess = state["sessions"].get(skey)
+        if not isinstance(sess, dict):
+            raise XloopError(f"session '{skey}' is not active; there is nothing to pause")
+        decision = paused_decision("paused by the user", [], state["latches"])
+        save_decision_on_session(sess, decision)
+        return (sess, decision)
+
+    sess, decision = update_state(get_home_dir(), _mutate, create_if_missing=False)
+    print(format_status_text(sess, decision))
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    """Handle `xloop resume`: like `xloop on` without a goal, but only for a session that is already on."""
+    main_cli, sid = detect_caller(args.main_cli, args.session_id, require_session_id=True)
+    state, _ = load_state_unlocked(get_home_dir())
+    if not isinstance(state["sessions"].get(f"{main_cli}:{sid}"), dict):
+        raise XloopError(f"session '{main_cli}:{sid}' is not active; run `xloop on \"<goal>\"` first")
+    args.goal = None
+    return cmd_on(args)
 
 
 def cmd_off(args: argparse.Namespace) -> int:
@@ -1519,6 +1555,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_on.add_argument("--main", dest="main_cli", default=None, help="Calling CLI name")
     p_on.add_argument("--session-id", default=None, help="Session identifier")
 
+    p_pause = sub.add_parser("pause", help="Stop the loop until `xloop resume`, keeping goal and settings")
+    p_pause.add_argument("--main", dest="main_cli", default=None, help="Calling CLI name")
+    p_pause.add_argument("--session-id", default=None, help="Session identifier")
+
+    p_res = sub.add_parser("resume", help="Continue a paused loop")
+    p_res.add_argument("--main", dest="main_cli", default=None, help="Calling CLI name")
+    p_res.add_argument("--session-id", default=None, help="Session identifier")
+
     p_off = sub.add_parser("off", help="Disable xloop for this session or all sessions")
     p_off.add_argument("--main", dest="main_cli", default=None, help="Calling CLI name")
     p_off.add_argument("--session-id", default=None, help="Session identifier")
@@ -1560,6 +1604,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     handlers = {
         "on": cmd_on,
+        "pause": cmd_pause,
+        "resume": cmd_resume,
         "off": cmd_off,
         "status": cmd_status,
         "cooldown": cmd_cooldown,
