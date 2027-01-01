@@ -1097,6 +1097,65 @@ pathlib.Path({str(self.count_file)!r}).open("a").write("call\\n")
         # Setting config on an inactive session fails cleanly.
         self.assertEqual(self._run("config", "--set", "max_parallel_write=1", env_extra=env_a).returncode, 1)
 
+    def test_pause_lasts_until_resume_or_on(self) -> None:
+        env = {"CLAUDE_CODE_SESSION_ID": "s1"}
+
+        def session() -> dict:
+            return json.loads((self.home / "state.json").read_text(encoding="utf-8"))["sessions"]["claude-code:s1"]
+
+        # Nothing to pause or resume yet.
+        for cmd in ("pause", "resume"):
+            r = self._run(cmd, env_extra=env)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("is not active", r.stderr)
+
+        self._set_quota(all_healthy_quota())
+        self.assertEqual(self._run("on", "goal a", env_extra=env).returncode, 0)
+        self.assertEqual(self._run("config", "--set", "max_parallel_write=1", env_extra=env).returncode, 0)
+        calls = self._call_count()
+        r = self._run("pause", env_extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mode: paused", r.stdout)
+        self.assertIn("paused by the user", r.stdout)
+        self.assertEqual(self._call_count(), calls)  # no quota lookup
+
+        # Nothing but resume or on ends it, although helpers are free.
+        for cmd in (
+            ("status",),
+            ("status", "--refresh"),
+            ("config", "--set", "main_offload_5h_pct=20"),
+            ("config", "--global", "--set", "worker_min_5h_pct=10"),
+            ("cooldown", "codex", "--kind", "transient"),
+            ("clear", "all"),
+            ("status", "--refresh"),
+        ):
+            r = self._run(*cmd, env_extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            saved = session()
+            self.assertEqual((saved["mode"], saved["reason"]), ("paused", "paused by the user"), cmd)
+            self.assertEqual(saved["rule"], xloop.MODE_RULES["paused"])
+
+        # Both ways out keep goal and settings.
+        for cmd in ("resume", "on"):
+            self.assertEqual(self._run("pause", env_extra=env).returncode, 0)
+            r = self._run(cmd, env_extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            saved = session()
+            self.assertEqual((saved["mode"], saved["goal"], saved["reason"]), ("offload", "goal a", None))
+            self.assertEqual(saved["config"], {"max_parallel_write": 1, "main_offload_5h_pct": 20})
+
+    def test_automatic_pause_waits_for_resume_and_pauses_again_if_still_blocked(self) -> None:
+        env = {"CLAUDE_CODE_SESSION_ID": "s1"}
+        self._set_quota(all_healthy_quota())
+        self.assertEqual(self._run("on", "goal a", env_extra=env).returncode, 0)
+        self.assertIn("mode: paused", self._run("cooldown", "main", "--kind", "auth", env_extra=env).stdout)
+        r = self._run("resume", env_extra=env)
+        self.assertIn("mode: paused", r.stdout)  # the login still fails
+        self.assertIn("auth", r.stdout)
+        self.assertEqual(self._run("clear", "main", env_extra=env).returncode, 0)
+        self.assertIn("mode: paused", self._run("status", "--refresh", env_extra=env).stdout)
+        self.assertIn("mode: offload", self._run("resume", env_extra=env).stdout)
+
 
 class TestClaudeCodeHook(unittest.TestCase):
     """Tests for hooks/claude_code.py covering every branch and subprocess safety."""
@@ -1214,6 +1273,27 @@ class TestClaudeCodeHook(unittest.TestCase):
         self.assertIn("standby", ctx2)
         self.assertIn("cron:", ctx2)
         self.assertIn("rule: allowed: note progress, set the wake-up", ctx2)
+
+    def test_paused_session_may_stop_and_is_not_told_to_go_on(self) -> None:
+        self._write_sessions(
+            {
+                "claude-code:s1": {
+                    "goal": "g",
+                    "mode": "paused",
+                    "reason": "paused by the user",
+                    "rule": xloop.MODE_RULES["paused"],
+                }
+            }
+        )
+        _, out = self._invoke_in_process(json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s1"}))
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("mode: paused | reason: paused by the user", ctx)
+        self.assertIn("xloop resume` only when the user wants the loop to continue", ctx)
+        self.assertNotIn("xloop status", ctx)
+        _, out = self._invoke_in_process(
+            json.dumps({"hook_event_name": "Stop", "session_id": "s1", "background_tasks": [], "session_crons": []})
+        )
+        self.assertEqual(out, {})
 
     def test_standby_past_and_invalid_wake_at(self) -> None:
         past_iso = "2020-01-01T00:00:00Z"

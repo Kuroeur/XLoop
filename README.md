@@ -61,6 +61,8 @@ ln -sfn ~/.xloop/skill ~/.gemini/config/skills/xloop
 All commands read and write `$XLOOP_HOME/state.json` (default `~/.xloop/state.json`).
 
 - `xloop on "<goal>" [--main CLI] [--session-id ID]` — enable the loop for this session, refresh quota, and print status. Re-running without a goal keeps the current goal and any session config overrides.
+- `xloop pause [--main CLI] [--session-id ID]` — stop the loop until `xloop resume`, keeping the goal and session settings. Does not query quota.
+- `xloop resume [--main CLI] [--session-id ID]` — end a pause: refresh quota, decide again, and print status. It pauses again if the problem is still there. `xloop on` ends a pause too.
 - `xloop off [--main CLI] [--session-id ID] [--all]` — disable the loop for this session (or all sessions), removing its temporary config overrides and session latches. Works even if `xsession` is missing.
 - `xloop status [--refresh] [--json] [--main CLI] [--session-id ID]` — compute and print the current routing decision (`active`, `offload`, `standby`, or `paused`), compact `quota:` line (marking rollout fallbacks `stale`), `blocked`, and the active `rule:`; refreshes quota when the cache exceeds TTL or `--refresh` is set. From a plain terminal without `--main`, lists active sessions from `state.json` (or prints the `sessions` object with `--json`) without querying quota.
 - `xloop config [--global] [--set KEY=JSON ...] [--unset KEY ...] [--json] [--main CLI] [--session-id ID]` — inspect or update global defaults or per-session overrides for any config key (validated and applied under lock, immediately recomputing cached mode/recommendation).
@@ -74,7 +76,7 @@ The main agent is the session that runs the loop. Its own quota decides whether 
 - `active`: the main agent is above its `main_offload_*` thresholds — it works as normal, with built-in subagents if needed, even if helpers are free.
 - `offload`: the main agent is at or below a `main_offload_*` threshold and `recommend` is the first free helper — plan and brainstorm, write briefs/notes, read diff/report, run one read-only check per result, and commit; do not write/fix code, rebuild data, run experiments, search widely, start any built-in subagent except the recommended one, or poll; send fixes to a worker and end the turn once worker(s) are running.
 - `standby`: the main agent hit a `main_standby_*` limit, or it must hand out work and no helper is free, and the wait is within `max_wait_hours` — set one wake-up first, hand any work (brainstorming and reviews too) to the `recommend` worker if there is one, do none of it yourself, and end the turn.
-- `paused`: wait exceeds `max_wait_hours` or `auth` failed — tell the user why and stop (`xloop off` removes the session; `paused` keeps it saved).
+- `paused`: the user ran `xloop pause`, the wait exceeds `max_wait_hours`, or the main agent's login failed (`auth`) — tell the user why and stop. It never ends by itself, even when quota is back: only `xloop resume` (or `xloop on`) continues the loop. After a login failure, run `xloop clear main` first.
 
 ## Settings
 
